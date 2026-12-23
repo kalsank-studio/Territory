@@ -209,6 +209,7 @@ const SUMMON_AT   = { here:'This planet', choice:'A planet of your choice', rand
 const SUMMON_SIDE = { self:'Your side', choose:'An opponent’s side', random:'A random opponent’s side' };
 /* Rarity is an outline: white, green, purple. Exotics glow. */
 const RARITIES = { basic:'Basic', elite:'Elite', exotic:'Exotic' };
+const RARITY_RANK = { token:0, basic:1, elite:2, exotic:3 };      // for sorting; tokens have none
 
 /** Sources a condition or filter can compare against: anything read from the
     game, never "its own" (a condition has no target to be its own). */
@@ -1730,6 +1731,9 @@ let UI = {             // transient view state
    round is learnable rather than incidental. */
 const PAUSE = 1000;
 const FLIP_MS = 460;
+/** Seeking through a replay runs the game flat out: no beats, no animations,
+    no drawing until it lands (UI.turbo). */
+const tq = ms => UI.turbo ? 0 : ms;
 
 /* A beat: a bar drops in at the top naming who is up and what phase it is,
    input is held for a second, then play continues. */
@@ -1743,7 +1747,7 @@ function pause(title, sub, next, playerIdx){
   setTimeout(()=>{
     if(G!==game || (G && G.epoch!==epoch)) return;   // the board was reset or replaced meanwhile
     UI.transition = null; if(G) G.hold = false; next();
-  }, PAUSE);
+  }, tq(PAUSE));
 }
 /* True whenever the board should not accept input. */
 function busy(){ return !!(UI.transition || UI.flipAnim || UI.animLock || UI.fxWait || UI.roundScreen || UI.dice || UI.intro || UI.intro || (G && G.choice)); }
@@ -1759,6 +1763,13 @@ function placementModeFor(s, kinds){
   return (s.placement==='simultaneous' && humans<=1) ? 'simultaneous' : 'turns';
 }
 
+/** The usual table for this many players: 5 planets and 6 rounds for two, one
+    more of each for every player after that. Picking a player count sets both;
+    either can still be changed by hand afterwards. */
+function tableDefaults(n){
+  const extra = clamp(n|0, 2, 4) - 2;
+  return {planets: clamp(5 + extra, 1, Math.max(1, LIB.planets.length)), rounds: RULES.rounds + extra};
+}
 /** The first human seat at a local table: the one the profile name goes to. */
 function firstHumanOf(s, n){ for(let i=0;i<n;i++) if((s.kinds[i]||'human')==='human') return i; return -1; }
 
@@ -1794,7 +1805,7 @@ function newGame(opts){
   }
 
   const planets = planetPool.slice(0, planetCount).map(p=>({
-    def:p.id, name:p.name, art:clone(p.art), hue:p.hue||'#4fd6b0',
+    def:p.id, name:p.name, art:clone(p.art), hue:p.hue||'#4fd6b0', model:p.model ? clone(p.model) : undefined,
     slots:clone(p.slots),
     board:players.map(()=>new Array(RULES.slotsPerPlayer).fill(null))
   }));
@@ -2263,11 +2274,19 @@ function flipCard(uid){
   if(!p || G.phase!=='reveal' || G.choice || UI.flipAnim || G.flipping) return;
   if(!faceDownOf(p).some(f=>f.card.uid===uid)) return;
   G.flipping = uid;                         // the engine's own "a card is turning" — no second flip meanwhile
-  UI.flipAnim = uid;
   UI.peekBoard = false;
-  render();
   const game = G, epoch = G.epoch;
-  setTimeout(()=>{ if(G!==game || G.epoch!==epoch) return; UI.flipAnim = null; G.flipping = null; resolveFlip(uid); }, FLIP_MS);
+  const turn = ()=>{
+    if(G!==game || G.epoch!==epoch) return;
+    camLand();
+    UI.flipAnim = uid;
+    render();
+    setTimeout(()=>{ if(G!==game || G.epoch!==epoch) return; UI.flipAnim = null; G.flipping = null; resolveFlip(uid); }, tq(FLIP_MS));
+  };
+  /* Anyone watching looks at the card first, then it turns. */
+  const at = faceDownOf(p).find(f=>f.card.uid===uid);
+  const lead = camCall([[at.planetIdx, p.idx, at.slotIdx]]);
+  if(lead){ render(); setTimeout(turn, lead); } else turn();
 }
 
 function resolveFlip(uid){
@@ -2633,7 +2652,7 @@ function rollForFirst(){
 }
 function showDice(){
   /* Only on a real screen; the headless tests have no layout to show it on. */
-  if(typeof document==='undefined' || !(document.documentElement.getBoundingClientRect().width > 0)) return;
+  if(typeof document==='undefined' || !(document.documentElement.getBoundingClientRect().width > 0) || UI.turbo) return;
   if(G.round===1 && introWanted()){ showIntro(showDice); return; }
   const game = G, epoch = G.epoch, spin = animOn();
   let done = false;
@@ -2719,7 +2738,7 @@ function diceHTML(){
     const sc = planetScore(pl), best = Math.max(...sc);
     const lead = sc.filter(v=>v===best).length===1 && best>0 ? sc.indexOf(best) : null;
     return `<span class="rs-planet" style="--po:${pl.hue};--pc:${lead==null?'var(--line-2)':PCOLORS[lead]}" title="${esc(pl.name)}">
-      <span class="rs-orb">${artHTML(pl.art, pl.name)}</span></span>`;
+      <span class="rs-orb">${p3ThumbHTML(pl)}</span></span>`;
   }).join('');
   return `<div class="dice-screen round-open ${landed?'landed':''}" data-ak="dice:${G.round}" data-act="dicego" role="dialog" aria-label="Round ${G.round} of ${G.rounds}">
     <div class="rs-inner">
@@ -2761,7 +2780,7 @@ function showRoundScreen(next, info, ms){
   UI.roundGo = go;
   UI.sel = null; UI.sheet = null;
   render();
-  const timer = setTimeout(go, ms||ROUND_MS);
+  const timer = setTimeout(go, tq(ms||ROUND_MS));
 }
 
 function roundScreenHTML(){
@@ -2776,7 +2795,7 @@ function roundScreenHTML(){
     const sc = planetScore(pl), best = Math.max(...sc);
     const lead = sc.filter(v=>v===best).length===1 && best>0 ? sc.indexOf(best) : null;
     return `<span class="rs-planet" style="--po:${pl.hue};--pc:${lead==null?'var(--ui-line-2)':PCOLORS[lead]}" title="${esc(pl.name)}">
-      <span class="rs-orb">${artHTML(pl.art, pl.name)}</span>
+      <span class="rs-orb">${p3ThumbHTML(pl)}</span>
       <span class="rs-score">${sc.map((v,i)=>`<b style="color:${PCOLORS[i]}">${v}</b>`).join('<i>\u00B7</i>')}</span></span>`;
   }).join('');
   const lastRound = rs.next===G.rounds;
@@ -4209,6 +4228,7 @@ function placeSummoned(card, ctx, place){
   card.faceUp = true;
   row[free] = card;
   markInPlay(card);
+  camCall([[place.planet, place.side, free]]);
   fxArrive(card, 'summon');
   const forWhom = place.side===ctx.owner ? '' : ` for ${G.players[place.side].name}`;
   say(`${G.players[ctx.owner].name} summons ${card.name}${forWhom} on ${G.planets[place.planet].name}.`, ctx.owner);
@@ -4586,6 +4606,7 @@ function whenFxIdle(cb){
 }
 
 function animOn(){
+  if(UI.turbo) return false;
   if(LIB && LIB.settings && LIB.settings.anim===false) return false;
   if(typeof window.matchMedia==='function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches) return false;
   return document.documentElement.getBoundingClientRect().width > 0;
@@ -4595,7 +4616,7 @@ function fxLayer(){
   if(!el){ el = document.createElement('div'); el.id = 'fxlayer'; el.setAttribute('aria-hidden','true'); document.body.appendChild(el); }
   return el;
 }
-function fxReset(){ UI.fx = freshFx(); UI.animLock = false; UI.fxWait = false; UI.roundScreen = null; UI.roundGo = null; UI.dice = null; UI.intro = null; UI.introGo = null; clearTimeout(UI.introT); clearInterval(UI.diceSpin); const l = document.getElementById('fxlayer'); if(l) l.innerHTML = ''; }
+function fxReset(){ UI.fx = freshFx(); UI.animLock = false; UI.fxWait = false; UI.roundScreen = null; UI.roundGo = null; UI.dice = null; UI.intro = null; UI.introGo = null; clearTimeout(UI.introT); clearInterval(UI.diceSpin); camReset(); const l = document.getElementById('fxlayer'); if(l) l.innerHTML = ''; }
 /** The face of a card on screen: a board card's mini, or a hand card. */
 function cardEl(uid){
   if(!uid) return null;
@@ -4655,18 +4676,172 @@ function glowAttr(uid){
 /** Wrap an action on cards in "beam first, then act". `go` does the work and
     returns the engine result; the uids are what it will touch. */
 function withBeams(ctx, uids, go){
-  emit('beam', {from:ctx.uid || null, to:uids.slice(), seat:ctx.owner});
-  if(UI.animLock || !startBeams(ctx, uids)) { uids.forEach(u=>glowCard(u, casterColour(ctx))); return go(); }
+  const fire = ()=>{
+    emit('beam', {from:ctx.uid || null, to:uids.slice(), seat:ctx.owner});
+    if(UI.animLock || !startBeams(ctx, uids)) { uids.forEach(u=>glowCard(u, casterColour(ctx))); return go(); }
+    UI.animLock = true;
+    const game = G, epoch = G.epoch;
+    setTimeout(()=>{
+      if(G!==game || G.epoch!==epoch){ UI.animLock = false; return; }
+      UI.animLock = false;
+      uids.forEach(u=>glowCard(u, casterColour(ctx)));
+      continueAfter(go());
+    }, FX_MS.beam);
+    return 'pause';
+  };
+  /* Whoever is watching moves to what's about to be affected before it happens. */
+  const at = uids.filter(u=>u!==ctx.uid).map(spotOf).filter(Boolean);
+  const lead = at.length && !UI.animLock ? camCall(at, true) : 0;
+  if(!lead) return fire();
   UI.animLock = true;
   const game = G, epoch = G.epoch;
   setTimeout(()=>{
-    if(G!==game || G.epoch!==epoch){ UI.animLock = false; return; }
     UI.animLock = false;
-    uids.forEach(u=>glowCard(u, casterColour(ctx)));
-    continueAfter(go());
-  }, FX_MS.beam);
+    if(G!==game || G.epoch!==epoch) return;
+    camLand();
+    continueAfter(fire());
+  }, lead);
   return 'pause';
 }
+
+/* --- the reveal camera -------------------------------------------------------
+   While someone else is revealing, the board zooms in on their face-down card
+   before it turns, then moves to whatever that card affects; anything that
+   touches more than one other card pulls back to show every planet. It's a
+   transform on .cam, inside the scrolling strip, driven frame by frame, so a
+   redraw half-way through a move carries on from where it was. Everything
+   that measures cards on screen (beams, crumbling, sliding) sees the real,
+   transformed positions.
+   The engine calls camCall() where a watcher should look; online that is also
+   sent on as an 'aim' event, so each device moves its own camera. */
+const CAM_MS = 460, CAM_IDLE_MS = 2600;
+const CAM = { x:0, y:0, s:1, mv:null, spots:null, raf:0, idle:null, off:null };
+const camAway = () => CAM.s!==1 || CAM.x!==0 || CAM.y!==0;
+const camEl = () => document.querySelector('#app .strip .cam');
+/** [planet, seat, slot] of a card on the board, or null. */
+function spotOf(uid){ const o = uid && locate(uid); return o ? [o.planetIdx, o.playerIdx, o.slotIdx] : null; }
+/** Is someone else (or a bot) turning cards over while this device looks on? */
+function camWatching(){
+  if(!G || G.over || G.tutorial || G.phase!=='reveal' || UI.screen!=='game' || UI.gate || UI.dice || UI.roundScreen) return false;
+  const p = currentPlayer(), me = viewerIdx();
+  if(!p || (p.idx===me && p.kind!=='bot')) return false;
+  if(G.choice && !G.choice.waiting && chooserOf(G.choice)===me && !isBot(me) && !UI.rp) return false;     // you've something to pick: the board is yours
+  return CAM.off!==turnTag();
+}
+/** From the engine: everyone watching should look here. Returns how long to
+    wait before going on (0 = don't). `hold`: online, wait even when this
+    device isn't the one watching, because somebody else's is. */
+function camCall(spots, hold){
+  emit('aim', {at:spots});
+  const t = camAim(spots);
+  if(t) return t;
+  return hold && G.online && animOn() && G.players.some(p=>p.kind==='human' && p.idx!==(currentPlayer()||{}).idx) ? CAM_MS : 0;
+}
+/** Look at one slot, or at every planet when there's more than one. */
+function camAim(spots, ms){
+  if(!spots || !spots.length || !prefOn('follow') || !animOn() || !camWatching()) return 0;
+  const to = camGoal(spots);
+  if(!to) return 0;
+  clearTimeout(CAM.idle);
+  CAM.idle = setTimeout(camHome, CAM_IDLE_MS);                        // nothing for a while (they're thinking): back to the whole board
+  const at = CAM.mv ? CAM.mv.to : CAM;
+  CAM.spots = spots;
+  if(Math.hypot(at.x-to.x, at.y-to.y) < 5 && Math.abs(at.s-to.s) < .03)                 // already looking there, or on the way
+    return CAM.mv ? Math.max(0, Math.ceil(CAM.mv.t0 + CAM.mv.ms - performance.now())) : 0;
+  camMove(to, ms || CAM_MS);
+  return ms || CAM_MS;
+}
+/** Where the camera has to be to look at these slots, as the board is laid out
+    this moment. Asked again every frame and after every redraw: scores and
+    hints change size as cards land, and the card should stay put regardless. */
+function camGoal(spots){
+  const cam = camEl();
+  const view = cam && camView();
+  if(!view) return null;
+  const o = cam.getBoundingClientRect(), bx = o.left - CAM.x, by = o.top - CAM.y;      // where .cam sits untransformed
+  const world = r => ({l:(r.left-o.left)/CAM.s, t:(r.top-o.top)/CAM.s, w:r.width/CAM.s, h:r.height/CAM.s});
+  let box, s;
+  const el = spots.length===1 ? document.querySelector(`#app [data-sp="${spots[0].join(':')}"]`) : null;
+  if(el){
+    box = world(el.getBoundingClientRect());
+    const pw = world(el.closest('.planet').getBoundingClientRect()).w;
+    s = clamp(Math.min(view.w/(pw*1.1), view.h/(box.h*2.5)), 1.2, 1.9);
+  }else{
+    const rs = [...cam.querySelectorAll('.planet')].map(e=>world(e.getBoundingClientRect()));
+    if(!rs.length) return null;
+    const l = Math.min(...rs.map(r=>r.l)), t = Math.min(...rs.map(r=>r.t));
+    box = {l, t, w:Math.max(...rs.map(r=>r.l+r.w))-l, h:Math.max(...rs.map(r=>r.t+r.h))-t};
+    s = clamp(Math.min((view.w-16)/box.w, (view.h-12)/box.h), .15, 1);
+  }
+  return {s, x: view.x - bx - (box.l+box.w/2)*s, y: view.y - by - (box.t+box.h/2)*s};
+}
+/** The part of the screen the planets show in: under the bars, above the hand. */
+function camView(){
+  const strip = $('.strip'), tray = $('.tray'), hud = $('.hud');
+  if(!strip) return null;
+  const r = strip.getBoundingClientRect();
+  const top = Math.max(r.top, hud ? hud.getBoundingClientRect().bottom : 0);
+  const bot = Math.min(r.bottom, innerHeight, tray ? tray.getBoundingClientRect().top : innerHeight);
+  return r.width && bot-top>60 ? {x:r.left+r.width/2, y:(top+bot)/2, w:r.width, h:bot-top} : null;
+}
+function camMove(to, ms){
+  CAM.mv = {from:{x:CAM.x, y:CAM.y, s:CAM.s}, to, t0:performance.now(), ms};
+  if(!CAM.raf) CAM.raf = requestAnimationFrame(camTick);
+}
+function camTick(now){
+  CAM.raf = 0;
+  const m = CAM.mv;
+  if(!m) return;
+  if(!m.home && CAM.spots) m.to = camGoal(CAM.spots) || m.to;
+  const k = clamp((now-m.t0)/m.ms, 0, 1), e = k<.5 ? 4*k*k*k : 1-Math.pow(-2*k+2, 3)/2;
+  ['x','y','s'].forEach(q=>{ CAM[q] = m.from[q] + (m.to[q]-m.from[q])*e; });
+  if(k>=1) CAM.mv = null; else CAM.raf = requestAnimationFrame(camTick);
+  camApply();
+}
+/** The wait is over: be there, even if this device dropped the last frames of the move. */
+function camLand(){
+  if(!CAM.mv || CAM.mv.home) return;
+  const to = (CAM.spots && camGoal(CAM.spots)) || CAM.mv.to;
+  Object.assign(CAM, {x:to.x, y:to.y, s:to.s}); CAM.mv = null;
+  camApply();
+}
+function camApply(){
+  const el = camEl(); if(!el) return;
+  const on = camAway() || !!CAM.mv;
+  el.style.transform = on ? `translate(${CAM.x}px,${CAM.y}px) scale(${CAM.s})` : '';
+  const strip = el.closest('.strip'); if(strip) strip.classList.toggle('is-cam', on);
+}
+function camHome(){
+  clearTimeout(CAM.idle); CAM.idle = null;
+  if(CAM.mv && CAM.mv.home) return;
+  if(!camAway() && !CAM.mv) return;
+  CAM.spots = null;
+  camMove({x:0, y:0, s:1}, CAM_MS);
+  CAM.mv.home = true;
+}
+function camReset(){
+  clearTimeout(CAM.idle); CAM.idle = null; CAM.mv = null; CAM.spots = null; CAM.x = CAM.y = 0; CAM.s = 1; CAM.off = null;
+  if(CAM.raf){ cancelAnimationFrame(CAM.raf); CAM.raf = 0; }
+  if(typeof document!=='undefined') camApply();
+}
+/** After every redraw: put the new board where the camera is, and let go once there's nothing to watch. */
+function camAfterRender(){
+  if(!camAway() && !CAM.mv) return;
+  if(UI.screen!=='game' || !G || G.over){ camReset(); return; }
+  camApply();
+  if(!camWatching()){ camHome(); return; }
+  if(CAM.spots && !CAM.mv){ const to = camGoal(CAM.spots); if(to){ Object.assign(CAM, to); camApply(); } }
+}
+/* Scrolling or dragging the board yourself takes the camera back until the next player's turn. */
+const camLetGo = ()=>{ if(camAway() || CAM.mv){ CAM.off = turnTag(); camHome(); } };
+(()=>{
+  let from = null;
+  const onBoard = e => e.target && e.target.closest && e.target.closest('.strip') && !e.target.closest('.p3');
+  document.addEventListener('pointerdown', e=>{ from = onBoard(e) ? {x:e.clientX, y:e.clientY} : null; }, true);
+  window.addEventListener('pointermove', e=>{ if(from && e.buttons && Math.hypot(e.clientX-from.x, e.clientY-from.y) > 14){ from = null; camLetGo(); } }, true);
+  window.addEventListener('pointerup', ()=>{ from = null; }, true);
+  document.addEventListener('wheel', e=>{ if(onBoard(e)) camLetGo(); }, {passive:true, capture:true});
+})();
 
 /* --- Power ticking up and down ------------------------------------------- */
 
@@ -4926,6 +5101,7 @@ function fxSlideRun(){
     const to = el.getBoundingClientRect();
     sl.running = true;
     const g = sl.ghost;
+    if(camSlide(uid, sl, to)) return;
     g.style.transition = `transform ${FX_MS.slide}ms cubic-bezier(.45,.05,.25,1), width ${FX_MS.slide}ms, height ${FX_MS.slide}ms`;
     requestAnimationFrame(()=>{
       g.style.transform = `translate(${to.left - sl.from.left}px, ${to.top - sl.from.top}px)`;
@@ -4940,7 +5116,587 @@ function fxSlideRun(){
     }, FX_MS.slide + 30);
   });
 }
+/** A card sliding while the camera watches: the camera goes with it, so the
+    copy is placed in board terms every frame rather than sent across the screen. */
+function camSlide(uid, sl, to){
+  const cam = camEl();
+  if(!cam || !prefOn('follow') || !camWatching()) return false;
+  const o = cam.getBoundingClientRect(), bx = o.left-CAM.x, by = o.top-CAM.y, s0 = CAM.s;
+  const w = r => ({l:(r.left-o.left)/s0, t:(r.top-o.top)/s0, w:r.width/s0, h:r.height/s0});
+  const a = w(sl.from), b = w(to), ms = FX_MS.slide + 120, t0 = performance.now();
+  const many = Object.keys(UI.fx.slides).map(spotOf).filter(Boolean);
+  camAim(many, ms);
+  const g = sl.ghost;
+  const step = now=>{
+    const k = clamp((now-t0)/ms, 0, 1), e = k<.5 ? 2*k*k : 1-Math.pow(-2*k+2, 2)/2, q = f => a[f]+(b[f]-a[f])*e;
+    g.style.left = bx+CAM.x+q('l')*CAM.s+'px'; g.style.top = by+CAM.y+q('t')*CAM.s+'px';
+    g.style.width = q('w')*CAM.s+'px'; g.style.height = q('h')*CAM.s+'px';
+    if(k<1 && g.isConnected) requestAnimationFrame(step);
+  };
+  step(t0); requestAnimationFrame(step);
+  fxBusyFor(ms + 40);
+  setTimeout(()=>{ g.remove(); delete UI.fx.slides[uid]; const now = cardEl(uid); if(now) now.classList.remove('fx-hidden'); }, ms + 30);
+  return true;
+}
 const slidingAttr = uid => UI.fx.slides && UI.fx.slides[uid] ? ' fx-hidden' : '';
+
+/* ------------------------------------------------------------------
+   6c. PLANET MODELS
+   Every planet is a real 3D body you can spin and move: a lit sphere with
+   relief, seas, clouds, an atmosphere, rings with shadows, and moons, drawn by
+   a small WebGL shader. One hidden WebGL canvas draws them all, one after the
+   other, and each is copied onto its own plain canvas on the board, so any
+   number of planets costs one graphics context.
+     modelOf(pl)    the planet's full model: pl.model over a default that suits
+                    its name and glow colour (every planet has one from the start)
+     p3HTML(id,pl)  a place on the page for a live, spinnable planet
+     p3ThumbHTML    a small still of it, for lists and the score rail
+     p3Mount()      after each redraw: puts the live canvases back in place
+   The surface is painted once per model into two textures ("baked"), so a
+   frame is only lighting. Without WebGL the planet's emoji or picture shows.
+   ------------------------------------------------------------------ */
+
+const P3_KINDS = {
+  terran:{label:'Living world', c:['#0d3b66','#3f8f5a','#d9cf9a'], accent:'#ffd27a', scale:1, warp:.5, level:.5, bump:.55, caps:.25, clouds:.45, glow:.15, atmo:.7},
+  ocean: {label:'Ocean',        c:['#06304f','#1c86a8','#bfe8dc'], accent:'#7ff0e0', scale:1.2, warp:.6, level:.72, bump:.35, caps:.12, clouds:.6, glow:.1, atmo:.8},
+  organic:{label:'Mycelial',    c:['#22163f','#5b3f8f','#c79be8'], accent:'#7dffc9', scale:1.1, warp:.6, level:.45, bump:.7, caps:0, clouds:.12, glow:.8, atmo:.6},
+  gas:   {label:'Gas giant',    c:['#7a5230','#d9a869','#fbe8c4'], accent:'#c4553a', scale:1, warp:.45, level:.5, bump:0, caps:.1, clouds:.1, glow:0, atmo:.5},
+  desert:{label:'Desert',       c:['#6b3d22','#c07f45','#f0cf94'], accent:'#ffb35c', scale:1.1, warp:.5, level:.5, bump:.6, caps:.08, clouds:.1, glow:0, atmo:.4},
+  molten:{label:'Molten',       c:['#1b1112','#3d2320','#7a3b2a'], accent:'#ff7a2e', scale:1.1, warp:.5, level:.45, bump:.8, caps:0, clouds:.08, glow:1, atmo:.55},
+  ice:   {label:'Ice',          c:['#5c8fb5','#bfe0ee','#f6fcff'], accent:'#9fe8ff', scale:1, warp:.4, level:.5, bump:.45, caps:.35, clouds:.15, glow:.1, atmo:.6},
+  moon:  {label:'Cratered',     c:['#5d6468','#9ba5a5','#dfe6e2'], accent:'#cfe8ff', scale:1, warp:.3, level:.5, bump:.9, caps:0, clouds:0, glow:0, atmo:.1},
+  image: {label:'Your picture', c:['#444444','#888888','#dddddd'], accent:'#ffffff', scale:1, warp:.3, level:.5, bump:.3, caps:0, clouds:.1, glow:0, atmo:.5}
+};
+const P3_ORDER = Object.keys(P3_KINDS);
+/* name: [low, high, fallback] — every number a model holds, so one from a file or another device is always safe to draw */
+const P3_NUM = { seed:[0,9999,1], scale:[.4,2.6,1], warp:[0,1,.5], level:[0,1,.5], bump:[0,1,.5], caps:[0,1,0], clouds:[0,1,0], glow:[0,1,0], atmo:[0,1,.6],
+  ring:[0,1,0], ringIn:[1.15,1.7,1.35], ringW:[.1,.8,.5], moons:[0,3,0], tilt:[-80,80,18], spin:[-1,1,.3], size:[.6,1,1] };
+const P3_COL = ['atmoC','cloudC','ringC','accent'];
+/* The planets that ship with the game, by name. */
+const P3_NAMED = {
+  'dirge winds':{kind:'gas', ring:0, warp:.8, seed:41}, 'verdance':{kind:'terran', seed:7},
+  'ashfall rim':{kind:'molten', seed:12}, 'the shoal':{kind:'ocean', seed:23}, 'the deep shoal':{kind:'ocean', seed:23},
+  'carillo prime':{kind:'organic', seed:5, moons:1}, 'corolla prime':{kind:'organic', seed:5, moons:1},
+  'hallow moon':{kind:'moon', seed:3}, 'hollow moon':{kind:'moon', seed:3},
+  'crepusculariat':{kind:'desert', seed:31, ring:.75, ringIn:1.4, ringW:.45, tilt:24}, 'silt garden':{kind:'desert', seed:31},
+  'nimbus reach':{kind:'gas', seed:18, ring:.85, ringIn:1.35, ringW:.6, tilt:-20},
+  'oasis':{kind:'terran', seed:77, level:.42, moons:1}, 'cradle of wrens':{kind:'terran', seed:77, level:.42},
+  'pearl kingdom':{kind:'ice', seed:9, ring:.4, ringIn:1.45, ringW:.25}
+};
+const p3Hex = c => typeof c==='string' && /^#[0-9a-f]{6}$/i.test(c) ? c.toLowerCase() : null;
+const p3Rgb = c => { const h = p3Hex(c) || '#888888'; return [1,3,5].map(i=>parseInt(h.slice(i,i+2),16)/255); };
+const p3Mix = (a,b,t) => { const x = p3Rgb(a), y = p3Rgb(b); return '#'+x.map((v,i)=>Math.round((v+(y[i]-v)*t)*255).toString(16).padStart(2,'0')).join(''); };
+const p3Seed = t => { let h = 7; for(const ch of String(t)) h = (h*31 + ch.charCodeAt(0)) % 9973; return h; };
+/** The model a planet has before anyone designs one: its kind from its name
+    (or picked by its id), its colours pulled toward its glow colour. */
+function p3Default(pl, kind){
+  const named = P3_NAMED[String(pl.name||'').trim().toLowerCase()] || {};
+  const seed = p3Seed((pl.id||pl.def||'')+pl.name);
+  const k = kind || (pl.art && pl.art.t==='img' ? 'image' : named.kind) || P3_ORDER[seed % (P3_ORDER.length-1)];
+  const K = P3_KINDS[k], hue = p3Hex(pl.hue) || K.c[1];
+  const pull = k==='molten' ? .12 : k==='moon' || k==='ice' ? .25 : .55;
+  const m = Object.assign({kind:k, seed}, K, kind ? {} : named, {kind:k});
+  delete m.label;
+  m.c = [p3Mix(K.c[0], p3Mix(hue,'#000000',.55), pull), p3Mix(K.c[1], hue, pull), p3Mix(K.c[2], p3Mix(hue,'#ffffff',.6), pull)];
+  if(k==='molten') m.accent = p3Mix(K.accent, hue, .3);
+  m.atmoC = p3Mix(hue, '#ffffff', .25);
+  m.cloudC = '#ffffff';
+  m.ringC = p3Mix(hue, '#fff1d6', .5);
+  return m;
+}
+function modelOf(pl){
+  const own = pl.model && typeof pl.model==='object' ? pl.model : {};
+  const kind = P3_KINDS[own.kind] ? own.kind : null;
+  const d = p3Default(pl, kind), m = {kind:d.kind};
+  Object.entries(P3_NUM).forEach(([k,[lo,hi,f]])=>{ const v = own[k]!=null ? +own[k] : d[k]!=null ? +d[k] : f; m[k] = clamp(isFinite(v)?v:f, lo, hi); });
+  m.moons = Math.round(m.moons);
+  m.c = [0,1,2].map(i=>p3Hex(own.c && own.c[i]) || d.c[i]);
+  P3_COL.forEach(k=>{ m[k] = p3Hex(own[k]) || d[k]; });
+  if(m.kind==='image'){ m.img = pl.art && pl.art.t==='img' ? pl.art.v : ''; if(!m.img) m.kind = 'moon'; }
+  return m;
+}
+const p3BakeKey = m => [m.kind,m.seed,m.c,m.accent,m.scale,m.warp,m.level,m.caps, m.img ? m.img.length+hashStr(m.img) : ''].join('|');
+
+const P3_VERT = 'attribute vec2 p;varying vec2 uv;void main(){uv=p*.5+.5;gl_Position=vec4(p,0.,1.);}';
+/* Paints a planet's skin, by direction from its centre, so there are no seams.
+   Pass 0: colour + how shiny (water, ice). Pass 1: height, light it gives off, cloud. */
+const P3_BAKE = `precision highp float;varying vec2 uv;
+uniform int uKind,uPass;uniform float uSeed,uScale,uWarp,uLevel,uCaps;uniform vec3 c0,c1,c2;uniform sampler2D uImg;
+vec3 h3(vec3 p){p=fract(p*vec3(.1031,.1030,.0973));p+=dot(p,p.yxz+33.33);return fract((p.xxy+p.yxx)*p.zyx);}
+float h1(vec3 p){p=fract(p*.1031);p+=dot(p,p.zyx+31.32);return fract((p.x+p.y)*p.z);}
+float n3(vec3 x){vec3 i=floor(x),f=fract(x);f=f*f*f*(f*(f*6.-15.)+10.);
+ return mix(mix(mix(h1(i),h1(i+vec3(1,0,0)),f.x),mix(h1(i+vec3(0,1,0)),h1(i+vec3(1,1,0)),f.x),f.y),
+  mix(mix(h1(i+vec3(0,0,1)),h1(i+vec3(1,0,1)),f.x),mix(h1(i+vec3(0,1,1)),h1(i+vec3(1,1,1)),f.x),f.y),f.z);}
+float fbm(vec3 p){float a=.5,s=0.;for(int i=0;i<6;i++){s+=a*n3(p);p=p*2.03+vec3(17.1,9.2,5.7);a*=.5;}return s;}
+float ridge(vec3 p){float a=.5,s=0.;for(int i=0;i<5;i++){float n=1.-abs(2.*n3(p)-1.);s+=a*n*n;p=p*2.07+vec3(3.1,11.7,7.3);a*=.5;}return s;}
+vec3 cell(vec3 p){vec3 b=floor(p),f=fract(p);float d1=9.,d2=9.,id=0.;
+ for(int x=-1;x<=1;x++)for(int y=-1;y<=1;y++)for(int z=-1;z<=1;z++){vec3 g=vec3(float(x),float(y),float(z));vec3 o=h3(b+g);vec3 r=g+o-f;float d=dot(r,r);
+  if(d<d1){d2=d1;d1=d;id=h1(b+g+7.);}else if(d<d2)d2=d;}
+ return vec3(sqrt(d1),sqrt(d2),id);}
+vec3 ramp(float t){return t<.5?mix(c0,c1,smoothstep(0.,1.,t*2.)):mix(c1,c2,smoothstep(0.,1.,t*2.-1.));}
+float craters(vec3 q){float h=0.,a=1.,s=2.2;for(int i=0;i<4;i++){vec3 c=cell(q*s+float(i)*13.);float r=.22+.24*c.z;float d=c.x/r;
+  h+=a*(smoothstep(1.,.25,d)*-.55+smoothstep(.35,0.,abs(d-1.))*.4);s*=1.95;a*=.55;}return h;}
+void main(){
+ float lo=(uv.x-.5)*6.2831853,la=(uv.y-.5)*3.14159265;
+ vec3 d=vec3(cos(la)*sin(lo),sin(la),cos(la)*cos(lo));
+ vec3 o=vec3(uSeed*1.37,uSeed*.71,uSeed*.29);o=mod(o,97.);
+ vec3 q=d*uScale*1.7+o;
+ vec3 w=vec3(fbm(q+3.1),fbm(q+11.7),fbm(q+23.9))-.5;
+ vec3 qw=q+w*uWarp*2.2;
+ float h=.5,sh=0.,em=0.;vec3 col=c1;float lat=abs(d.y);
+ if(uKind==0||uKind==1){
+  float f=fbm(qw*1.25)+.16*(ridge(qw*2.4)-.4);
+  float sea=mix(.28,.68,uLevel);float land=smoothstep(sea-.004,sea+.012,f);
+  float up=clamp((f-sea)*4.2,0.,1.);
+  vec3 g=mix(c1*mix(.75,1.15,fbm(q*7.)),c2,smoothstep(.3,.95,up+.25*(fbm(q*5.)-.5)));
+  float shelf=smoothstep(sea-.11,sea,f);
+  col=mix(mix(c0*.72,mix(c0,c1,uKind==1?.75:.42),shelf*shelf),g,land);
+  h=mix(.40,.42+up*.5,land);sh=1.-land;
+  em=land*smoothstep(.62,.78,n3(q*24.))*smoothstep(.45,.62,fbm(q*3.+40.))*(1.-up);
+ }else if(uKind==2){
+  vec3 c=cell(qw*2.1);vec3 e=cell(qw*5.3+9.);
+  float v=smoothstep(.13,.0,c.y-c.x),v2=smoothstep(.10,.0,e.y-e.x);
+  float net=max(v,v2*.55*smoothstep(.75,.35,c.x));float body=fbm(q*2.6);
+  col=ramp(clamp(body*1.15-.1+.25*(c.z-.5),0.,1.));col*=mix(1.,.62,smoothstep(.0,.3,c.x));
+  float spores=smoothstep(.16,.05,e.x)*step(mix(.95,.35,uLevel),e.z);
+  em=clamp(net*(.35+.9*smoothstep(.35,.7,fbm(q*1.6+7.)))+spores,0.,1.);
+  h=.35+.35*(1.-c.x)+.25*net+.12*body;sh=.25;
+ }else if(uKind==3){
+  float t=fbm(vec3(q.x*1.6,d.y*3.+o.y,q.z*1.6));
+  vec3 sw=vec3(fbm(q*2.3),fbm(q*2.3+5.),fbm(q*2.3+9.))-.5;
+  float y=d.y*uScale*5.5+o.x+(t-.5)*uWarp*1.7+sw.x*uWarp*1.3;
+  float b=fbm(vec3(y,o.y,.5))*.75+.25*fbm(vec3(y*3.1,sw.y*3.*uWarp,o.z))+.12*(sw.z);
+  b=clamp((b-.24)*1.9,0.,1.);col=ramp(b);
+  float sl=.9+uSeed;float sy=-.32+.18*sin(uSeed*2.1);
+  vec3 sd=normalize(vec3(cos(sy)*sin(sl),sin(sy),cos(sy)*cos(sl)));vec3 df=d-sd;df.y*=1.9;float sr=length(df)+(sw.y)*.12;
+  float eye=smoothstep(.34,.12,sr),rim=smoothstep(.09,.0,abs(sr-.3));
+  col=mix(col,mix(c0,c2,.5+.5*sin(sr*46.+sw.x*9.)),eye*.65*step(.02,uLevel));col=mix(col,c2,rim*.55*step(.02,uLevel));
+  h=.5;sh=.05;
+ }else if(uKind==4){
+  float dn=ridge(vec3(qw.x*1.3,qw.y*3.1,qw.z*1.3)),mesa=smoothstep(.48,.56,fbm(qw*1.5));
+  float t=clamp(fbm(qw*2.2)*.9+dn*.45-.12,0.,1.);col=ramp(t);col=mix(col,c0,mesa*.55*uLevel*1.4*(.6+.4*sin(fbm(q*4.)*40.)));
+  h=.35+dn*.28+mesa*.3;
+ }else if(uKind==5){
+  vec3 c=cell(qw*1.9);vec3 e=cell(qw*4.6+3.);float cr=min((c.y-c.x)*1.0,(e.y-e.x)*1.7+.05);
+  float hot=smoothstep(mix(.03,.26,uLevel),0.,cr+.10*(fbm(q*6.)-.5));float pool=smoothstep(.62,.72,fbm(qw*1.4+30.));
+  col=ramp(clamp(fbm(q*3.4)*1.2-.2,0.,1.))*(.7+.6*ridge(q*3.));em=clamp(hot+pool*.85,0.,1.);col=mix(col,c2,em*.4);
+  h=.35+.45*smoothstep(0.,.35,cr)+.2*fbm(q*5.)-pool*.25;sh=.1;
+ }else if(uKind==6){
+  vec3 c=cell(qw*1.5);float ck=smoothstep(.055,.0,c.y-c.x)+.7*smoothstep(.05,.0,abs(fbm(qw*2.1)-.5));
+  float t=.45+.55*fbm(q*2.2)+.2*(c.z-.5);col=mix(c1,c2,clamp(t,0.,1.));col=mix(col,c0,clamp(ck,0.,1.)*mix(.35,1.,uLevel));
+  h=.55+.25*fbm(q*4.)-.25*ck;sh=.55;em=ck*.35;
+ }else if(uKind==7){
+  float k=craters(q*.8);float ma=smoothstep(.46,.6,fbm(qw*1.1));
+  col=ramp(clamp(.55+.5*(fbm(q*3.)-.5)+k*.35-ma*.5*uLevel,0.,1.));h=clamp(.5+k*.55+.12*(fbm(q*6.)-.5),0.,1.);
+ }else{
+  vec3 t=texture2D(uImg,uv).rgb;col=t;h=dot(t,vec3(.3,.59,.11));
+ }
+ float cap=smoothstep(0.,.05,lat-(1.02-uCaps*.62)+(fbm(q*4.)-.5)*.16)*step(.001,uCaps);
+ if(uKind!=3){col=mix(col,mix(c2,vec3(.95,.98,1.),.75),cap);h=mix(h,.62+.1*fbm(q*6.),cap);sh=mix(sh,.4,cap);em*=1.-cap;}else col=mix(col,c0,cap*.6);
+ vec3 cq=d*2.1+o+w*1.8;float cl=fbm(vec3(cq.x*1.1,cq.y*2.3,cq.z*1.1)+fbm(cq*1.7)*1.1);
+ gl_FragColor=uPass==0?vec4(clamp(col,0.,1.),sh):vec4(clamp(h,0.,1.),clamp(em,0.,1.),cl,1.);
+}`;
+/* One frame: ray against sphere, ring plane and moons, lit from the upper left. */
+const P3_FRAG = `precision highp float;varying vec2 uv;
+uniform vec2 uRes,uOff;uniform float uR,uBump,uClouds,uGlow,uAtmo,uRing,uRIn,uRW,uCl,uSeed,uPx;uniform mat3 uRot;
+uniform vec3 uAcc,uAtC,uClC,uRC;uniform vec4 uM[3];uniform sampler2D tA,tB;
+const vec3 L=vec3(-.52,.50,.69);const float PI=3.14159265;
+vec2 ll(vec3 d){return vec2(atan(d.x,d.z)/(2.*PI)+.5,asin(clamp(d.y,-1.,1.))/PI+.5);}
+float h1(float x){return fract(sin(x*127.1+uSeed)*4375.85);}
+float nn(float x){float i=floor(x),f=fract(x);f=f*f*(3.-2.*f);return mix(h1(i),h1(i+1.),f);}
+float ringA(float r){float t=(r-uRIn)/uRW;if(t<0.||t>1.)return 0.;
+ float a=.45+.35*nn(t*9.)+.3*nn(t*31.)-.15;a*=1.-.85*smoothstep(.03,.0,abs(t-.62));return clamp(a,0.,1.)*smoothstep(0.,.04,t)*smoothstep(1.,.93,t)*uRing;}
+void main(){
+ vec2 p=(uv*uRes-uRes*.5-uOff)/uR;float r=length(p);vec3 l=normalize(L);vec4 o=vec4(0.);
+ vec3 rn=uRot*vec3(0.,1.,0.);float zs=-9.;
+ float disc=smoothstep(1.+uPx,1.-uPx,r);
+ if(disc>0.){
+  float rr=min(r,.9999);vec2 pp=p*(rr/max(r,.0001));float z=sqrt(1.-rr*rr);zs=z;vec3 N=vec3(pp,z);
+  vec3 d=N*uRot;vec2 t=ll(d);vec4 A=texture2D(tA,t),B=texture2D(tB,t);
+  float cl=sqrt(max(1.-d.y*d.y,.04));vec3 E=normalize(vec3(d.z,0.,-d.x)+vec3(1e-5,0.,0.)),U=cross(d,E);
+  float e=1./512.;
+  float dx=(texture2D(tB,t+vec2(e,0.)).r-texture2D(tB,t-vec2(e,0.)).r)/cl;
+  float dy=texture2D(tB,t+vec2(0.,2.*e)).r-texture2D(tB,t-vec2(0.,2.*e)).r;
+  vec3 Nb=normalize(N-uRot*(E*dx+U*dy)*uBump*2.6);
+  float nl=dot(N,l),df=smoothstep(-.08,.95,dot(Nb,l))*smoothstep(-.22,.18,nl);
+  vec2 ct=t+vec2(uCl,0.);float cv=texture2D(tB,ct).b,cs=texture2D(tB,ct+vec2(.012,-.010)).b;
+  float th=mix(.80,.36,uClouds);float C=smoothstep(th,th+.16,cv)*step(.001,uClouds),CS=smoothstep(th,th+.16,cs)*step(.001,uClouds);
+  float sh=1.;
+  if(uRing>0.){float den=dot(rn,l);if(abs(den)>.02){float q=-dot(rn,N)/den;if(q>0.)sh=1.-.62*ringA(length(N+l*q));}}
+  vec3 col=A.rgb*(df*1.22*sh*(1.-.4*CS)+.075);
+  vec3 H=normalize(l+vec3(0.,0.,1.));col+=vec3(1.,.96,.9)*A.a*pow(max(dot(Nb,H),0.),46.)*.75*sh*(1.-C);
+  float night=smoothstep(.25,-.15,nl);
+  col+=uAcc*B.g*uGlow*(.55+1.0*night)*(1.-C*.7)*1.35;
+  col=mix(col,uClC*(smoothstep(-.12,.9,nl)*1.12*sh+.06),C*.9);
+  float fr=pow(1.-z,2.6);col+=uAtC*fr*uAtmo*(.12+1.05*smoothstep(-.35,.8,nl));
+  col*=mix(1.,.80+.20*z,.6);
+  o=vec4(col,1.)*disc;
+ }
+ if(r>=1.-uPx&&uAtmo>0.){float g=exp(-(r-1.)*11.)*(1.-smoothstep(1.,1.45,r));float lit=.18+.95*smoothstep(-.6,.9,dot(p/max(r,.001),l.xy)/.72);
+  float a=clamp(g*uAtmo*.55*lit,0.,1.)*(1.-o.a);o+=vec4(uAtC*a,a);}
+ if(uRing>0.&&abs(rn.z)>.015){
+  float z=-(rn.x*p.x+rn.y*p.y)/rn.z;vec3 q=vec3(p,z);float d=length(q);float a=ringA(d);
+  if(a>0.&&!(r<1.&&z<zs)){float b=dot(q,l);float s=(b<0.&&dot(q,q)-b*b<1.)?.18:1.;
+   float g=.75+.35*nn(((d-uRIn)/uRW)*17.);vec3 c=uRC*g*(.35+.75*s*(.45+.55*abs(dot(rn,l))));a*=smoothstep(.015,.08,abs(rn.z));o=vec4(c*a,a)+o*(1.-a);}
+ }
+ for(int i=0;i<3;i++){vec4 m=uM[i];if(m.w<=0.)continue;vec2 q=(p-m.xy)/m.w;float k=length(q);float e=smoothstep(1.+uPx/m.w,1.-uPx/m.w,k);
+  if(e>0.&&!(m.z<0.&&r<1.)){float kk=min(k,.999);vec3 N=vec3(q*(kk/max(k,.001)),sqrt(1.-kk*kk));float v=texture2D(tB,ll(N*uRot)).r;
+   vec3 c=mix(vec3(.62,.66,.68),uAtC,.22)*(.7+.6*v)*(smoothstep(-.05,.95,dot(N,l))*1.1+.06);o=vec4(c*e,e)+o*(1.-e);}}
+ gl_FragColor=o;
+}`;
+
+/* --- the one graphics context --------------------------------------------- */
+const P3 = { gl:null, cv:null, tried:false, bake:null, draw:null, skins:new Map(), items:new Map(), thumbs:new Map(), want:new Set(), raf:0, last:0, slow:0, n:0, idle:true, imgs:new Map() };
+function p3GL(){
+  if(P3.gl || P3.tried) return P3.gl;
+  P3.tried = true;
+  /* no layout (the headless tests): no 3D either */
+  if(typeof document==='undefined' || !(document.documentElement.getBoundingClientRect().width > 0)) return null;
+  try{
+    const cv = document.createElement('canvas');
+    const gl = cv.getContext('webgl', {alpha:true, premultipliedAlpha:true, antialias:false, depth:false});
+    if(!gl) return null;
+    P3.cv = cv; P3.gl = gl;
+    p3Setup();
+    cv.addEventListener('webglcontextlost', e=>{ e.preventDefault(); P3.skins.clear(); P3.lost = true; });
+    cv.addEventListener('webglcontextrestored', ()=>{ P3.lost = false; p3Setup(); P3.items.forEach(it=>{ it.dirty = true; }); p3Wake(); });
+  }catch(e){ console.warn('3D planets are off:', e); P3.gl = null; }
+  return P3.gl;
+}
+function p3Setup(){
+  const gl = P3.gl;
+  const prog = fs=>{
+    const sh = (t, src)=>{ const s = gl.createShader(t); gl.shaderSource(s, src); gl.compileShader(s);
+      if(!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s)); return s; };
+    const p = gl.createProgram();
+    gl.attachShader(p, sh(gl.VERTEX_SHADER, P3_VERT)); gl.attachShader(p, sh(gl.FRAGMENT_SHADER, fs));
+    gl.bindAttribLocation(p, 0, 'p'); gl.linkProgram(p);
+    if(!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+    const u = {}, n = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS);
+    for(let i=0;i<n;i++){ const nm = gl.getActiveUniform(p, i).name; u[nm.replace('[0]','')] = gl.getUniformLocation(p, nm); }
+    return {p, u};
+  };
+  P3.bake = prog(P3_BAKE); P3.draw = prog(P3_FRAG);
+  gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1,3,-1,-1,3]), gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+  gl.disable(gl.BLEND);
+  P3.fbo = gl.createFramebuffer();
+}
+/** The two textures of a model's surface, painted once and kept (the last 24). */
+function p3Skin(m){
+  const key = p3BakeKey(m), have = P3.skins.get(key);
+  if(have){ P3.skins.delete(key); P3.skins.set(key, have); return have; }
+  let img = null;
+  if(m.kind==='image'){
+    img = P3.imgs.get(m.img);
+    if(!img){ img = new Image(); P3.imgs.set(m.img, img); img.onload = ()=>{ P3.items.forEach(it=>{ it.dirty = true; }); p3Wake(); }; img.src = m.img; }
+    if(!img.complete || !img.naturalWidth) return null;
+  }
+  const gl = P3.gl, W = 512, H = 256, u = P3.bake.u;
+  const tex = data=>{ const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t);
+    if(data){ gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, data); gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false); }
+    else gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, W, H, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE); return t; };
+  let src = null;
+  gl.activeTexture(gl.TEXTURE0);
+  if(img){
+    /* the picture goes on twice, mirrored, so its edges meet at the back */
+    const c = document.createElement('canvas'); c.width = W; c.height = H; const x = c.getContext('2d');
+    x.save(); x.translate(256, 0); x.drawImage(img, -128, 0, 256, H); x.scale(-1, 1); x.drawImage(img, -384, 0, 256, H); x.drawImage(img, 128, 0, 256, H); x.restore();
+    try{ src = tex(c); }catch(e){ return null; }                 // a picture this page isn't allowed to read
+  }
+  const out = {a:tex(), b:tex()};
+  gl.disable(gl.SCISSOR_TEST);                       // a frame's clipping must not cut the skin short
+  gl.useProgram(P3.bake.p); gl.viewport(0, 0, W, H);
+  gl.uniform1i(u.uKind, {terran:0, ocean:1, organic:2, gas:3, desert:4, molten:5, ice:6, moon:7, image:8}[m.kind]);
+  gl.uniform1f(u.uSeed, m.seed % 997); gl.uniform1f(u.uScale, m.scale); gl.uniform1f(u.uWarp, m.warp); gl.uniform1f(u.uLevel, m.level); gl.uniform1f(u.uCaps, m.caps);
+  ['c0','c1','c2'].forEach((k,i)=>gl.uniform3fv(u[k], p3Rgb(m.c[i])));
+  if(u.uImg) gl.uniform1i(u.uImg, 0);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, P3.fbo);
+  [out.a, out.b].forEach((t,i)=>{
+    gl.bindTexture(gl.TEXTURE_2D, src);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0);
+    gl.uniform1i(u.uPass, i); gl.drawArrays(gl.TRIANGLES, 0, 3);
+  });
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  if(src) gl.deleteTexture(src);
+  P3.skins.set(key, out);
+  if(P3.skins.size > 24){ const [k, old] = P3.skins.entries().next().value; gl.deleteTexture(old.a); gl.deleteTexture(old.b); P3.skins.delete(k); }
+  return out;
+}
+
+/* --- turning: unit quaternions [x,y,z,w] ----------------------------------- */
+const qMul = (a,b) => [a[3]*b[0]+a[0]*b[3]+a[1]*b[2]-a[2]*b[1], a[3]*b[1]-a[0]*b[2]+a[1]*b[3]+a[2]*b[0], a[3]*b[2]+a[0]*b[1]-a[1]*b[0]+a[2]*b[3], a[3]*b[3]-a[0]*b[0]-a[1]*b[1]-a[2]*b[2]];
+const qAxis = (x,y,z,a) => { const n = Math.hypot(x,y,z)||1, s = Math.sin(a/2)/n; return [x*s,y*s,z*s,Math.cos(a/2)]; };
+const qNorm = q => { const n = Math.hypot(...q)||1; return q.map(v=>v/n); };
+/** Column by column, as WebGL wants it: the planet's own directions to the screen's. */
+const qMat = ([x,y,z,w]) => [1-2*(y*y+z*z),2*(x*y+z*w),2*(x*z-y*w), 2*(x*y-z*w),1-2*(x*x+z*z),2*(y*z+x*w), 2*(x*z+y*w),2*(y*z-x*w),1-2*(x*x+y*y)];
+const p3Pose = m => qNorm(qMul(qMul(qAxis(1,0,0,.30), qAxis(0,0,1,-m.tilt*Math.PI/180)), qAxis(0,1,0,(m.seed%360)*Math.PI/180)));
+
+/** Draw a model into the shared canvas, w × h pixels. `st`: {q, off:[x,y] px, zoom, t}. */
+function p3Paint(m, w, h, box, st){
+  const gl = P3.gl, skin = p3Skin(m);
+  if(!skin || P3.lost) return 0;
+  if(P3.cv.width < w || P3.cv.height < h){ P3.cv.width = Math.max(P3.cv.width, w); P3.cv.height = Math.max(P3.cv.height, h); }
+  const u = P3.draw.u, half = Math.min(w,h)/2;
+  const reach = Math.max(1.12, m.ring>0 ? m.ringIn+m.ringW : 0, m.moons ? 1.72+.16*(m.moons-1) : 0);
+  const R = Math.min(box*.47*m.size, half*.95/reach) * st.zoom;
+  gl.useProgram(P3.draw.p); gl.viewport(0, 0, w, h);
+  gl.enable(gl.SCISSOR_TEST); gl.scissor(0, 0, w, h); gl.clearColor(0,0,0,0); gl.clear(gl.COLOR_BUFFER_BIT);
+  gl.uniform2f(u.uRes, w, h); gl.uniform2f(u.uOff, st.off[0], -st.off[1]); gl.uniform1f(u.uR, R); gl.uniform1f(u.uPx, 1.1/R);
+  gl.uniformMatrix3fv(u.uRot, false, qMat(st.q));
+  gl.uniform1f(u.uBump, m.bump); gl.uniform1f(u.uClouds, m.clouds); gl.uniform1f(u.uGlow, m.glow); gl.uniform1f(u.uAtmo, m.atmo);
+  gl.uniform1f(u.uRing, m.ring); gl.uniform1f(u.uRIn, m.ringIn); gl.uniform1f(u.uRW, m.ringW); gl.uniform1f(u.uSeed, m.seed%97); gl.uniform1f(u.uCl, (st.t*.004)%1);
+  gl.uniform3fv(u.uAcc, p3Rgb(m.accent)); gl.uniform3fv(u.uAtC, p3Rgb(m.atmoC)); gl.uniform3fv(u.uClC, p3Rgb(m.cloudC)); gl.uniform3fv(u.uRC, p3Rgb(m.ringC));
+  const M = qMat(st.q), moons = new Float32Array(12);
+  for(let i=0;i<m.moons;i++){
+    const a = st.t*(.32-.07*i) + i*2.4 + m.seed, d = 1.5+.16*i, x = Math.sin(a)*d, z = Math.cos(a)*d, y = .12*Math.sin(a+i);
+    moons.set([M[0]*x+M[3]*y+M[6]*z, M[1]*x+M[4]*y+M[7]*z, M[2]*x+M[5]*y+M[8]*z, .15-.03*i], i*4);
+  }
+  gl.uniform4fv(u.uM, moons);
+  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, skin.a); gl.uniform1i(u.tA, 0);
+  gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, skin.b); gl.uniform1i(u.tB, 1);
+  gl.activeTexture(gl.TEXTURE0);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+  return R;
+}
+
+/* --- on the page ------------------------------------------------------------ */
+/** Where a live planet goes. Its emoji shows underneath until (or unless) 3D runs. */
+function p3HTML(id, pl, big){
+  P3.src = P3.src || {}; P3.src[id] = pl;
+  return `<div class="p3 ${big?'big':''}" data-p3="${esc(id)}"><span class="orb p3-flat" style="--po:${esc(pl.hue||'#4fd6b0')}">${artHTML(pl.art, pl.name)}</span></div>`;
+}
+/** After every redraw the page is new, but the canvases are kept: each goes
+    back in its place with its picture still on it, turned as it was. */
+function p3Mount(){
+  const spots = document.querySelectorAll('#app [data-p3]');
+  P3.motion = prefOn('spin') && animOn();
+  if(!spots.length && !P3.want.size){ P3.items.forEach(it=>{ it.on = false; }); return; }
+  if(!p3GL()) return;
+  P3.items.forEach(it=>{ it.on = false; });
+  const game = G ? (G.gameId||'') : '';
+  spots.forEach(el=>{
+    const id = el.dataset.p3, pl = P3.src[id]; if(!pl) return;
+    const own = id==='studio' ? 'studio:'+(UI.editPlanet||'') : id+':'+game;
+    let it = P3.items.get(id);
+    if(!it){
+      const cv = document.createElement('canvas'), grab = document.createElement('div');
+      cv.className = 'p3-cv'; cv.setAttribute('aria-hidden','true');
+      grab.className = 'p3-grab'; grab.tabIndex = 0; grab.setAttribute('role','img');
+      it = {id, cv, grab, ctx:cv.getContext('2d'), t:Math.random()*60}; grab._p3 = it;
+      P3.items.set(id, it);
+    }
+    const m = modelOf(pl), sig = JSON.stringify(m);
+    if(it.own!==own){ it.own = own; it.q = p3Pose(m); it.v = [0,0]; it.off = [0,0]; it.zoom = 1; it.drawn = false; it.dirty = true; }
+    if(it.sig!==sig){ it.sig = sig; it.m = m; it.dirty = true; }
+    it.grab.setAttribute('aria-label', `${pl.name}, a 3D model. Drag to spin it.`);
+    it.el = el; it.on = true;
+    el.append(it.cv, it.grab);
+    if(it.drawn) el.classList.add('p3-on');
+  });
+  p3Wake();
+}
+function p3Wake(){ if(!P3.raf && P3.gl) P3.raf = requestAnimationFrame(p3Loop); }
+function p3Loop(now){
+  P3.raf = 0;
+  const live = [...P3.items.values()].filter(it=>it.on && it.el.isConnected);
+  /* a covered board doesn't need drawing */
+  const covered = UI.screen==='game' && !!(UI.dice || UI.roundScreen || UI.gate || UI.winFx || (UI.intro && UI.intro.stage==='vs'));
+  const gap = now - P3.last;
+  /* A device that can't keep up gets fewer, smaller frames, then only the ones you ask for. */
+  const every = P3.slow ? 64 : 30;
+  if(gap >= every-3){
+    if(P3.busyLast && gap < 1000){ P3.avg = (P3.avg||every)*.9 + gap*.1; if(++P3.n > 24 && P3.avg > (P3.slow ? 130 : 62) && P3.slow < 2){ P3.slow++; P3.n = 0; P3.avg = 0; } }
+    P3.last = now; P3.busyLast = false;
+    const dt = Math.min(gap, 100)/1000;
+    let bakes = 0;
+    if(!covered) for(const it of live){
+      const held = P3G.it===it, coast = Math.hypot(it.v[0], it.v[1]) > .02;
+      const idle = P3.motion && P3.slow < 2;
+      if(!held && coast){ p3Turn(it, it.v[0]*dt, it.v[1]*dt); const k = Math.exp(-dt*1.9); it.v = [it.v[0]*k, it.v[1]*k]; it.dirty = true; }
+      if(!held && idle){ it.q = qNorm(qMul(it.q, qAxis(0,1,0, it.m.spin*.5*dt))); it.t += dt; it.dirty = true; }
+      if(!it.dirty) continue;
+      const r = it.el.getBoundingClientRect();
+      if(it.drawn && (r.bottom < 0 || r.top > innerHeight || r.right < 0 || r.left > innerWidth)) continue;
+      if(!P3.skins.has(p3BakeKey(it.m)) && bakes++){ it.dirty = true; continue; }     // paint one new surface a frame
+      p3DrawItem(it); P3.busyLast = true;
+    }
+    if(!covered && !bakes) p3Thumb();
+  }
+  const more = !covered && (live.some(it=>it.dirty || Math.hypot(it.v[0],it.v[1])>.02) || P3.want.size);
+  if((live.length && ((P3.motion && P3.slow<2) || covered)) || more || P3G.it) p3Wake();
+}
+function p3DrawItem(it){
+  const box = it.el.offsetWidth, cs = it.cv.offsetWidth;
+  if(!box || !cs) return;
+  const dpr = P3.slow ? 1 : Math.min(2, window.devicePixelRatio||1), w = Math.round(cs*dpr);
+  if(it.cv.width!==w || it.cv.height!==w){ it.cv.width = w; it.cv.height = w; }
+  const R = p3Paint(it.m, w, w, box*dpr, {q:it.q, off:it.off.map(v=>v*dpr), zoom:it.zoom, t:it.t});
+  if(!R){ it.dirty = false; return; }              // its picture is still loading; it wakes us when it's in
+  it.ctx.clearRect(0, 0, w, w);
+  it.ctx.drawImage(P3.cv, 0, P3.cv.height-w, w, w, 0, 0, w, w);
+  it.R = R/dpr; it.dirty = false; it.box = box;
+  const d = Math.max(44, it.R*2.1);
+  it.grab.style.cssText = `width:${d}px;height:${d}px;transform:translate(calc(-50% + ${it.off[0]}px),calc(-50% + ${it.off[1]}px))`;
+  if(!it.drawn){ it.drawn = true; it.el.classList.add('p3-on'); }
+}
+/** Turn a planet by a drag of (dx, dy), in radians, about the screen's own axes. */
+function p3Turn(it, dx, dy){ const a = Math.hypot(dx, dy); if(a) it.q = qNorm(qMul(qAxis(dy, dx, 0, a), it.q)); }
+
+/* Stills, for lists and the rail: drawn when there's a moment, then kept. */
+function p3ThumbHTML(pl){
+  const m = modelOf(pl), key = JSON.stringify(m), have = P3.thumbs.get(key);
+  if(have) return `<img class="p3-still" src="${have}" alt="">`;
+  if(P3.tried && !P3.gl) return artHTML(pl.art, pl.name);
+  P3.want.add(key);
+  return `<span class="p3-soon" data-p3t="${hashStr(key)}">${artHTML(pl.art, pl.name)}</span>`;
+}
+function p3Thumb(){
+  const key = P3.want.values().next().value;
+  if(!key) return;
+  const m = JSON.parse(key);
+  if(!p3Paint(m, 80, 80, 80, {q:p3Pose(m), off:[0,0], zoom:1, t:0})){ P3.want.delete(key); if(m.kind==='image'){ setTimeout(()=>{ if(!P3.thumbs.has(key) && (P3.thumbTry = (P3.thumbTry||0)+1) < 40){ P3.want.add(key); p3Wake(); } }, 300); } return; }
+  const c = document.createElement('canvas'); c.width = c.height = 80;
+  c.getContext('2d').drawImage(P3.cv, 0, P3.cv.height-80, 80, 80, 0, 0, 80, 80);
+  const url = c.toDataURL('image/png');
+  P3.want.delete(key);
+  if(P3.thumbs.size > 80) P3.thumbs.delete(P3.thumbs.keys().next().value);
+  P3.thumbs.set(key, url);
+  document.querySelectorAll(`[data-p3t="${hashStr(key)}"]`).forEach(el=>{ el.outerHTML = `<img class="p3-still" src="${url}" alt="">`; });
+}
+
+/* --- hands on -----------------------------------------------------------------
+   One finger (or the mouse) spins a planet, and it keeps turning when you let
+   go. Two fingers — or Shift / the right button — move it and, by spreading,
+   make it bigger. A double tap puts it back. Only the ball itself takes the
+   drag, so the row still scrolls from everywhere around it. */
+const P3G = { it:null, pts:new Map(), pan:false, tap:0, moved:0, at:0 };
+function p3Limit(it){
+  const lim = it.box*.42;
+  it.off = it.off.map(v=>clamp(v, -lim, lim)); it.zoom = clamp(it.zoom, .7, 1.45); it.dirty = true;
+}
+document.addEventListener('pointerdown', e=>{
+  const g = e.target && e.target.closest && e.target.closest('.p3-grab');
+  if(!g || !g._p3) return;
+  const it = g._p3;
+  if(P3G.it && P3G.it!==it) return;
+  if(!P3G.it){ P3G.it = it; P3G.pts.clear(); P3G.moved = 0; it.v = [0,0]; }
+  P3G.pan = e.shiftKey || e.button===2;
+  P3G.pts.set(e.pointerId, {x:e.clientX, y:e.clientY}); P3G.at = performance.now();
+  try{ if(g.hasPointerCapture && g.hasPointerCapture(e.pointerId)) g.releasePointerCapture(e.pointerId); }catch(err){}   // a redraw may move the ball under the finger
+  g.classList.add('held');
+  if(e.pointerType==='mouse') e.preventDefault();
+  p3Wake();
+});
+window.addEventListener('pointermove', e=>{
+  const it = P3G.it, pt = it && P3G.pts.get(e.pointerId);
+  if(!pt) return;
+  const s = CAM.s || 1, dx = (e.clientX-pt.x)/s, dy = (e.clientY-pt.y)/s;
+  const both = [...P3G.pts.values()];
+  P3G.moved += Math.hypot(dx, dy);
+  if(P3G.pts.size > 1){
+    const o = both.find(q=>q!==pt), before = Math.hypot(pt.x-o.x, pt.y-o.y), after = Math.hypot(e.clientX-o.x, e.clientY-o.y);
+    it.off = [it.off[0]+dx/2, it.off[1]+dy/2]; if(before > 8) it.zoom *= after/before; p3Limit(it);
+  }else if(P3G.pan){ it.off = [it.off[0]+dx, it.off[1]+dy]; p3Limit(it); }
+  else{
+    const k = 1/Math.max(it.R||40, 20), now = performance.now(), dt = Math.max(8, now-P3G.at)/1000; P3G.at = now;
+    p3Turn(it, dx*k, dy*k); it.v = [it.v[0]*.6 + dx*k/dt*.4, it.v[1]*.6 + dy*k/dt*.4].map(v=>clamp(v, -14, 14)); it.dirty = true;
+  }
+  pt.x = e.clientX; pt.y = e.clientY;
+  e.preventDefault(); p3Wake();
+}, {passive:false});
+function p3Release(e){
+  const it = P3G.it;
+  if(!it || !P3G.pts.delete(e.pointerId) || P3G.pts.size) return;
+  P3G.it = null; it.grab.classList.remove('held');
+  if(performance.now()-P3G.at > 90) it.v = [0,0];                    // held still before letting go: it stays put
+  if(!(prefOn('anim') && animOn())) it.v = [0,0];
+  if(P3G.moved < 6 && e.type==='pointerup'){
+    const now = Date.now();
+    if(now-P3G.tap < 350){ it.q = p3Pose(it.m); it.off = [0,0]; it.zoom = 1; it.v = [0,0]; P3G.tap = 0; } else P3G.tap = now;
+  }
+  it.dirty = true; p3Wake();
+}
+window.addEventListener('pointerup', p3Release); window.addEventListener('pointercancel', p3Release);
+document.addEventListener('contextmenu', e=>{ if(e.target && e.target.closest && e.target.closest('.p3-grab')) e.preventDefault(); });
+document.addEventListener('keydown', e=>{
+  const it = e.target && e.target._p3, d = {ArrowLeft:[-.25,0], ArrowRight:[.25,0], ArrowUp:[0,-.25], ArrowDown:[0,.25]}[e.key];
+  if(!it || !d || UI.rp) return;
+  e.preventDefault(); p3Turn(it, d[0], d[1]); it.dirty = true; p3Wake();
+});
+
+/* --- the Studio's planet designer (admin only) -------------------------------- */
+const P3_SLIDERS = [
+  ['Surface', [['scale','Feature size','Bigger number, finer detail'],['warp','Swirl'],['level','Amount'],['bump','Relief'],['caps','Polar caps']]],
+  ['Air & light', [['clouds','Clouds'],['atmo','Atmosphere'],['glow','Night glow']]],
+  ['Rings & moons', [['ring','Rings'],['ringIn','Ring gap'],['ringW','Ring width'],['moons','Moons']]],
+  ['Body', [['size','Size'],['tilt','Tilt'],['spin','Spin']]]
+];
+const P3_LEVEL = { terran:'Sea level', ocean:'Sea level', organic:'Spores', gas:'Storm', desert:'Mesas', molten:'Lava', ice:'Cracks', moon:'Dark plains', image:'Amount' };
+const P3_COLOURS = { terran:['Sea','Land','Highlands'], ocean:['Deep water','Shallows','Islands'], organic:['Hollows','Flesh','Ridges'], gas:['Dark bands','Bands','Bright bands'], molten:['Crust','Rock','Scorched'] };
+function planetModelHTML(sel){
+  if(!isAdmin()) return `<div class="card-panel stack model-panel"><b>3D model</b><div class="model-stage">${p3HTML('studio', sel, true)}</div>
+    <p class="tiny muted" style="margin:0;text-align:center">Drag to spin it. Only an admin can redesign it.</p></div>`;
+  const m = modelOf(sel), names = P3_COLOURS[m.kind] || ['Dark','Middle','Light'];
+  const val = (k,v) => k==='moons' ? String(v) : k==='tilt' ? Math.round(v)+'\u00B0' : (Math.round(v*100)/100).toString();
+  const slider = ([k,l])=>{ const [lo,hi] = P3_NUM[k]; return `<label class="field model-num"><span>${k==='level'?P3_LEVEL[m.kind]:l}<output data-mout="${k}">${val(k,m[k])}</output></span>
+      <input type="range" data-mbind="${k}" min="${lo}" max="${hi}" step="${k==='moons'||k==='tilt'?1:.01}" value="${m[k]}"></label>`; };
+  const col = (k,l,v) => `<label class="model-col"><input type="color" data-mbind="${k}" value="${v}"><span>${l}</span></label>`;
+  return `<div class="card-panel stack model-panel">
+    <div class="row"><b style="flex:1">3D model</b>
+      <button class="btn sm" data-act="mrandom">\u{1F3B2} Surprise me</button>
+      <button class="btn sm ghost" data-act="mreset" ${sel.model?'':'disabled'}>Reset</button></div>
+    <div class="model-stage">${p3HTML('studio', sel, true)}</div>
+    <p class="tiny muted" style="margin:0;text-align:center">Drag to spin, two fingers or Shift-drag to move, double-tap to put it back.</p>
+    <div class="row model-kinds" style="gap:6px">${P3_ORDER.filter(k=>k!=='image' || (sel.art && sel.art.t==='img')).map(k=>`<button class="chip ${m.kind===k?'on':''}" aria-pressed="${m.kind===k}" data-act="mkind" data-v="${k}">${P3_KINDS[k].label}</button>`).join('')}</div>
+    <div class="model-cols">${m.kind==='image'?'':m.c.map((v,i)=>col('c'+i, names[i], v)).join('')}${col('accent','Glow light',m.accent)}${col('atmoC','Atmosphere',m.atmoC)}${col('cloudC','Clouds',m.cloudC)}${col('ringC','Rings',m.ringC)}</div>
+    ${P3_SLIDERS.map(([h,list])=>`<div class="model-group"><div class="sb-label">${h}</div><div class="model-nums">${list.map(slider).join('')}</div></div>`).join('')}
+    <div class="row"><label class="field" style="width:120px"><span>Pattern number</span><input type="number" min="0" max="9999" data-mbind="seed" value="${m.seed}"></label>
+      <p class="tiny muted" style="flex:1;margin:0;align-self:flex-end">The same settings with another number give a different world of the same kind.</p></div>
+  </div>`;
+}
+const p3Store = m => { const o = clone(m); delete o.img; return o; };
+function modelEdit(k, el){
+  const sel = selectedPlanet();
+  if(!sel || !isAdmin()) return;
+  const m = p3Store(modelOf(sel));
+  if(/^c[0-2]$/.test(k)) m.c[+k[1]] = p3Hex(el.value) || m.c[+k[1]];
+  else if(P3_COL.includes(k)) m[k] = p3Hex(el.value) || m[k];
+  else if(P3_NUM[k]){ const v = parseFloat(el.value); if(!isFinite(v)) return; m[k] = clamp(v, P3_NUM[k][0], P3_NUM[k][1]);
+    const out = document.querySelector(`[data-mout="${k}"]`); if(out) out.textContent = k==='tilt' ? Math.round(m[k])+'\u00B0' : k==='moons' ? m[k] : Math.round(m[k]*100)/100; }
+  else return;
+  const tilt = k==='tilt';
+  sel.model = m; saveSoon();
+  /* the preview follows without redrawing the page, so a slider keeps hold of your finger */
+  const it = P3.items.get('studio');
+  if(it){ it.m = modelOf(sel); it.sig = JSON.stringify(it.m); if(tilt || k==='seed') it.q = p3Pose(it.m); it.dirty = true; p3Wake(); }
+  const rs = document.querySelector('[data-act="mreset"]'); if(rs) rs.disabled = false;
+}
+function modelAct(a, v){
+  const sel = selectedPlanet();
+  if(!sel || !isAdmin()) return;
+  if(a==='mreset') delete sel.model;
+  else if(a==='mkind' && P3_KINDS[v]){
+    const old = modelOf(sel), d = modelOf(Object.assign({}, sel, {model:{kind:v}}));
+    /* a new kind brings its own surface; the rings, moons and body you set stay */
+    ['ring','ringIn','ringW','moons','tilt','spin','size','seed','ringC'].forEach(k=>{ d[k] = old[k]; });
+    sel.model = p3Store(d);
+  }else if(a==='mrandom'){
+    const kinds = P3_ORDER.filter(k=>k!=='image'), kind = kinds[uiRnd(kinds.length)], r = (lo,hi) => lo + Math.random()*(hi-lo);
+    const h = Math.random(), hsl = (hh,s,l) => { const f = n=>{ const k = (n+hh*12)%12; return l - s*Math.min(l,1-l)*Math.max(-1, Math.min(k-3, 9-k, 1)); }; return '#'+[f(0),f(8),f(4)].map(x=>Math.round(x*255).toString(16).padStart(2,'0')).join(''); };
+    const h2 = (h + (Math.random()<.5 ? .08 : .38) + Math.random()*.1) % 1;
+    const m = modelOf(Object.assign({}, sel, {model:{kind}}));
+    Object.assign(m, {seed:uiRnd(9999), scale:r(.7,1.7), warp:r(.2,.9), level:r(.3,.7), clouds: kind==='moon' ? 0 : r(0,.65), ring: Math.random()<.4 ? r(.4,1) : 0, ringIn:r(1.25,1.5), ringW:r(.2,.65),
+      moons: Math.random()<.45 ? 1+uiRnd(3) : 0, tilt:Math.round(r(-35,35)), spin:r(.15,.5)*(Math.random()<.5?-1:1),
+      c: kind==='molten' ? [hsl(h,.25,.08), hsl(h,.3,.18), hsl(h,.45,.32)] : [hsl(h,.55,.2), hsl(h2,.42,.46), hsl(h2,.5,.8)], accent:hsl((h+.5)%1,.95,.62), atmoC:hsl(h2,.7,.72), ringC:hsl(h2,.3,.76)});
+    sel.model = p3Store(m);
+  }
+  const it = P3.items.get('studio'); if(it) it.own = null;        // a new body: start it from its own pose
+  saveSoon(); render();
+}
 
 /* ------------------------------------------------------------------
    7. RENDERING
@@ -4989,7 +5745,10 @@ function steadyEntrances(){
   UI.akSeen = seen;
 }
 function render(){
+  if(UI.turbo) return;                       // seeking a replay: drawn once it lands
   const strip = $('.strip'), hand = $('.hand');
+  const chatEl = document.querySelector('.chat-log');      // the chat stays where its reader left it
+  const chatMemo = chatEl ? {top: chatEl.scrollTop, end: chatEl.scrollHeight - chatEl.scrollTop - chatEl.clientHeight < 24} : null;
   if(strip) scrollMemo.strip = strip.scrollLeft;
   if(hand)  scrollMemo.hand  = hand.scrollLeft;
 
@@ -5012,7 +5771,7 @@ function render(){
   }
   maybeWinFx();
   /* a redraw while someone is typing keeps them in the same box, caret and all */
-  const ae = document.activeElement, keyAttr = ae && ae.dataset && ['so','pf','onInput','au'].find(k=>ae.dataset[k]);
+  const ae = document.activeElement, keyAttr = ae && ae.dataset && ['so','pf','onInput','au','chat'].find(k=>ae.dataset[k]);
   const keep = keyAttr ? {sel:`[data-${keyAttr.replace(/[A-Z]/g, m=>'-'+m.toLowerCase())}="${ae.dataset[keyAttr]}"]`, a:ae.selectionStart, b:ae.selectionEnd} : null;
   $('#app').innerHTML = html;
   $('#overlay').innerHTML = viewOverlays() + (UI.rp && UI.screen==='game' ? replayBarHTML() : '') + (UI.screen==='game' && G && G.tutorial ? tutCoachHTML() : '');
@@ -5024,9 +5783,13 @@ function render(){
   if(G && G.tutorial && UI.screen==='game') tutMark();
   if(G && G.online && !G.isView && ON.role==='host') hostBroadcast();     // guests see what the host sees
 
+  const c2 = document.querySelector('.chat-log');
+  if(c2) c2.scrollTop = (!chatMemo || chatMemo.end) ? c2.scrollHeight : chatMemo.top;
   const s2 = $('.strip'), h2 = $('.hand');
   if(s2) s2.scrollLeft = scrollMemo.strip;
   if(h2) h2.scrollLeft = scrollMemo.hand;
+  p3Mount();
+  camAfterRender();
   if(UI.justFlipped){ const el = document.querySelector('[data-uid="'+UI.justFlipped+'"]'); if(el) el.classList.add('justflipped'); }
 
   /* The card is drawn back-up, then flipped on the next frame so the browser
@@ -5175,13 +5938,15 @@ function viewSetup(){
 }
 /* --- BOARD -----------------------------------------------------
    Layout, top to bottom, is one continuous chain of ownership:
-     opponents' rows → the planet itself → the slot rules → your row
-   so the closer something is to your thumb, the more it belongs to you.
+     the planet itself → your row (outlined in your colour) → everyone else's
+   Your slots sit directly under the planet and their rules, inside one closed
+   outline, so they read as a single thing that is yours; other players' rows
+   follow underneath, each under its own coloured name.
    ---------------------------------------------------------------- */
 
 /** With a single human at the table there is nobody to hand the device to, so
     the board never turns around: it stays on that seat's side all game and the
-    bots play in the rows above. */
+    bots play in the rows underneath. */
 function lockedSeat(){
   if(!G || G.over) return null;
   const humans = G.players.filter(p=>p.kind==='human');
@@ -5268,6 +6033,7 @@ function viewBoard(){
       <div class="hud-right">
       <button class="icon-btn grave-btn" data-act="sheet" data-v="grave" aria-label="Graveyard, ${G.grave.length} cards">\u{1FAA6}${G.grave.length?`<span class="count">${G.grave.length}</span>`:''}</button>
       ${G.sandbox?`<button class="icon-btn sb-btn" data-act="sheet" data-v="sandbox" aria-label="Sandbox tools">\u{1F9EA}</button>`:''}
+      ${(G.online || G.isView) && inRoom() ? `<button class="icon-btn chat-btn" data-act="sheet" data-v="chat" aria-label="Chat${CH.unread?`, ${CH.unread} new`:''}">\u{1F4AC}${CH.unread && UI.sheet!=='chat' ? `<span class="count">${CH.unread>9?'9+':CH.unread}</span>` : ''}</button>` : ''}
       <button class="icon-btn" data-act="sheet" data-v="log" aria-label="Game log">\u2261</button>
       <button class="icon-btn" data-act="sheet" data-v="menu" aria-label="Menu">\u22EF</button>
       </div>
@@ -5283,7 +6049,7 @@ function viewBoard(){
 
     ${G.over ? seatSwitchHTML(meIdx) : ''}
 
-    <div class="strip">${G.planets.map((pl,i)=>planetHTML(pl,i,meIdx)).join('')}</div>
+    <div class="strip"><div class="world"><div class="cam">${G.planets.map((pl,i)=>planetHTML(pl,i,meIdx)).join('')}</div></div></div>
 
     ${G.over ? reviewFootHTML(me) : trayHTML(me, !live || !mine || !!UI.transition)}
   </div>`;
@@ -5303,16 +6069,15 @@ function playersBarHTML(meIdx, simulPlace){
      cards over now); players who have already revealed this round fade back. */
   const revealing = G.phase==='reveal' && !G.over;
   const now = revealing ? (G.revealer||0) : 0;
-  return `<div class="lockbar players-bar" role="status" aria-label="Players">${order.map(i=>{
+  return `<div class="lockbar players-bar n${order.length}" role="status" aria-label="Players">${order.map(i=>{
     const q = G.players[i], me = i===meIdx;
     const en = me ? shownEnergy(q) : q.energy;
     const state = simulPlace ? (q.locked ? '\u2713 locked in' : 'placing\u2026') : '';
     const pos = order.indexOf(i);
-    const ord = `<span class="pb-ord ${pos===now?'now':''} ${revealing&&pos<now?'done':''}" title="${pos===now ? (revealing?'Revealing now':'Reveals first this round') : ordinal(pos+1)+' to reveal this round'}">${ordinal(pos+1)}</span>`;
-    return `<span class="lockchip ${simulPlace&&q.locked?'in':''} ${simulPlace&&!q.locked?'placing':''} ${me?'me':''}" style="--pc:${PCOLORS[i]}">
-      ${ord}<span class="dot" style="--pc:${PCOLORS[i]}"></span><b class="pb-name">${q.emoji?`<span class="pb-emo">${esc(q.emoji)}</span>`:''}${esc(me?'You':q.name)}</b>
-      <span class="pb-stat" ${me?'data-pben':''} aria-label="${en} Energy">\u26A1${en}</span><span class="pb-stat" aria-label="${q.hand.length} cards in hand">\u{1F0CF}${q.hand.length}</span>
-      ${state ? `<i>${state}</i>` : ''}
+    const ord = `<span class="pb-ord ${pos===now?'now':''} ${revealing&&pos<now?'done':''}" title="${pos===now ? (revealing?'Revealing now':'Reveals first this round') : ordinal(pos+1)+' to reveal this round'}">${pos+1}<i>${ordinal(pos+1).slice(-2)}</i></span>`;
+    return `<span class="lockchip ${simulPlace&&q.locked?'in':''} ${simulPlace&&!q.locked?'placing':''} ${me?'me':''} ${revealing&&pos===now?'live':''}" style="--pc:${PCOLORS[i]}">
+      <span class="pb-who">${ord}<b class="pb-name">${q.emoji?`<span class="pb-emo">${esc(q.emoji)}</span>`:''}${esc(me?'You':q.name)}</b></span>
+      <span class="pb-nums"><span class="pb-stat" ${me?'data-pben':''} aria-label="${en} Energy">\u26A1${en}</span><span class="pb-stat" aria-label="${q.hand.length} cards in hand">\u{1F0CF}${q.hand.length}</span>${state ? `<i class="pb-state" title="${q.locked?'Locked in':'Still placing'}"><span class="vh">${state}</span></i>` : ''}</span>
     </span>`;
   }).join('')}</div>`;
 }
@@ -5345,6 +6110,13 @@ function reviewFootHTML(me){
 
 /* --- one planet ------------------------------------------------- */
 
+/* Drawn rather than an emoji, so it takes the colour of whoever is winning. */
+const CROWN = '<svg class="crown" viewBox="0 0 24 24" role="img" aria-label="Winning here"><path d="M2.6 6.6 7.4 10.4 12 3.4l4.6 7 4.8-3.8-1.7 10.2H4.3zM4.3 18.4h15.4v2.4H4.3z"/></svg>';
+/** Whose row this is: their name on a block of their own colour. */
+function sideLabelHTML(p, mine){
+  return `<div class="side-label ${mine?'you':''}" style="--pc:${PCOLORS[p.idx]}"><b class="sl-name">${p.emoji?`<span class="sl-emo">${esc(p.emoji)}</span>`:''}${esc(p.name)}</b>${mine?'<span class="sl-tag">Your slots</span>':''}</div>`;
+}
+
 function planetHTML(pl, pi, meIdx){
   const scores = planetScore(pl);
   const best = Math.max(...scores);
@@ -5354,14 +6126,14 @@ function planetHTML(pl, pi, meIdx){
     return `<div class="tally-row ${lead?'lead':''}" style="--pc:${PCOLORS[i]}">
       <span class="dot" style="--pc:${PCOLORS[i]}"></span>
       <span class="bar"><i style="width:${Math.round(scores[i]/maxBar*100)}%"></i></span>
-      <b>${scores[i]}</b>${lead?'<span class="crown">\u25C6</span>':'<span style="width:8px"></span>'}
+      <b>${scores[i]}</b>${lead?CROWN:'<span class="crown-gap"></span>'}
     </div>`;
   }).join('');
 
   const others = G.players.filter(p=>p.idx!==meIdx);
   const otherRows = others.map(p=>`
     <div class="side">
-      <div class="side-label"><span class="dot" style="--pc:${PCOLORS[p.idx]}"></span>${esc(p.name)}</div>
+      ${sideLabelHTML(p, false)}
       <div class="slots">${pl.slots.map((s,si)=>slotHTML(pl,pi,p.idx,si,false)).join('')}</div>
     </div>`).join('');
 
@@ -5382,19 +6154,19 @@ function planetHTML(pl, pi, meIdx){
   const zone = arranging() ? `data-drop="planet" data-p="${pi}"` : '';
   return `<div class="planet ${hot?'hot':''}" data-planet="${pi}" ${zone}>
     <div class="planet-head">
-      <div class="orb" style="--po:${pl.hue}">${artHTML(pl.art, pl.name)}</div>
-      <div style="min-width:0">
+      ${p3HTML('b'+pi, pl)}
+      <div class="planet-info">
         <div class="planet-name">${esc(pl.name)}</div>
         <div class="planet-sub">${holdText(scores, meIdx)}</div>
+        <div class="tally">${tally}</div>
       </div>
     </div>
-    <div class="tally">${tally}</div>
-    ${otherRows}
-    <div class="side mine">
+    <div class="side mine" style="--pc:${PCOLORS[meIdx]}">
+      ${sideLabelHTML(G.players[meIdx], true)}
       <div class="rules">${rules}</div>
       <div class="slots">${pl.slots.map((s,si)=>slotHTML(pl,pi,meIdx,si,true)).join('')}</div>
-      <div class="side-label you"><span class="dot" style="--pc:${PCOLORS[meIdx]}"></span>Your slots</div>
     </div>
+    ${otherRows}
   </div>`;
 }
 
@@ -5540,7 +6312,7 @@ function miniHTML(card, pc, met, committed, peeking, actState){
 /** The back of a card. Yours keeps its Energy pip so you can plan the order
     you pay in; an opponent's tells you nothing at all. */
 function backHTML(card, pc, mine, flippable){
-  return `<div class="mini back ${flippable?'flippable':''}" style="--pc:${pc}" data-uid="${card.uid}">
+  return `<div class="mini back ${flippable?'flippable':''} ${UI.flipAsk===card.uid?'asked':''}" style="--pc:${pc}" data-uid="${card.uid}">
     <span class="rings" aria-hidden="true"></span>
     <span class="sigil">\u25C7</span>
     ${mine?`<span class="c">${card.cost}</span>`:''}
@@ -5560,7 +6332,7 @@ function scoreRailHTML(me){
     if(state==='win') held++; else if(mine>0||best>0) level++;
     return `<button class="pip ${state}" data-act="goplanet" data-p="${i}"
         style="--po:${pl.hue};--pc:${PCOLORS[me.idx]}" aria-label="${esc(pl.name)}: ${mine} versus ${best}">
-      <span class="pip-orb">${artHTML(pl.art, pl.name)}</span>
+      <span class="pip-orb">${p3ThumbHTML(pl)}</span>
       <span class="pip-num"><b>${mine}</b><i>${best}</i></span>
     </button>`;
   }).join('');
@@ -5791,7 +6563,7 @@ function choiceSheetHTML(){
       <div class="stack" style="padding:6px 0">${ch.options.map(([pi,si],k)=>{
         const pl = G.planets[pi], sl = pl.slots[si];
         return `<button class="btn planet-pick" data-act="pickslot" data-i="${k}">
-          <span class="orb" style="--po:${pl.hue};width:26px;height:26px;font-size:13px">${artHTML(pl.art,pl.name)}</span>
+          <span class="orb" style="--po:${pl.hue};width:26px;height:26px;font-size:13px">${p3ThumbHTML(pl)}</span>
           ${esc(pl.name)} \u00B7 slot ${si+1}<span class="muted tiny" style="margin-left:auto">${esc(condText(sl.cond))} \u2192 ${esc(rewText(sl.rew))}</span></button>`;
       }).join('')}</div>
     </div>`;
@@ -5829,7 +6601,7 @@ function choiceSheetHTML(){
       <div class="stack" style="padding:6px 0">${ch.options.map(pi=>{
         const pl = G.planets[pi], sc = planetScore(pl);
         return `<button class="btn planet-pick" data-act="movedest" data-i="${pi}">
-          <span class="orb" style="--po:${pl.hue};width:26px;height:26px;font-size:13px">${artHTML(pl.art,pl.name)}</span>
+          <span class="orb" style="--po:${pl.hue};width:26px;height:26px;font-size:13px">${p3ThumbHTML(pl)}</span>
           ${esc(pl.name)}<span class="muted tiny" style="margin-left:auto">${sc.map((v,i)=>`<b style="color:${PCOLORS[i]}">${v}</b>`).join(' \u00B7 ')}</span></button>`;
       }).join('')}</div>
     </div>`;
@@ -5995,6 +6767,7 @@ function viewOverlays(){
     }
   }
 
+  if(UI.screen==='game' && G && !UI.sheet) out += yourTurnHTML();
   if(UI.sheet==='hist' && UI.screen==='profile') return out + historySheetHTML();
   if(UI.sheet==='rplog' && UI.screen==='replay') return out + rpLogSheetHTML();
   if(UI.sheet==='pgame' && UI.screen==='player') return out + playerGameSheetHTML();
@@ -6009,28 +6782,80 @@ function viewOverlays(){
   }
 
   if(UI.sheet==='menu' && G){
-    out += `<div class="scrim" data-act="closesheet"></div><div class="sheet">
-      <div class="sheet-head"><h3>Game menu</h3><button class="btn sm ghost" data-act="closesheet">Close</button></div>
-      <div class="stack">
+    const tab = ['rules','settings'].includes(UI.menuTab) ? UI.menuTab : 'game';
+    out += `<div class="scrim" data-act="closesheet"></div><div class="sheet menu-sheet">
+      <div class="sheet-head"><h3>${tab==='rules' ? 'Rules' : tab==='settings' ? 'Settings' : 'Game menu'}</h3><button class="btn sm ghost" data-act="closesheet">Close</button></div>
+      <div class="pf-tabs menu-tabs" role="tablist">
+        <button class="chip ${tab==='game'?'on':''}" role="tab" aria-selected="${tab==='game'}" data-act="menutab" data-v="game">Game</button>
+        <button class="chip ${tab==='settings'?'on':''}" role="tab" aria-selected="${tab==='settings'}" data-act="menutab" data-v="settings">Settings</button>
+        <button class="chip ${tab==='rules'?'on':''}" role="tab" aria-selected="${tab==='rules'}" data-act="menutab" data-v="rules">Rules</button>
+      </div>
+      ${tab==='rules' ? `<div class="stack menu-rules">${rulesBodyHTML()}</div>` : tab==='settings' ? settingsBodyHTML() : `<div class="stack">
         <div class="row">
           ${G.players.map(p=>`<span class="chip"><span class="dot" style="--pc:${PCOLORS[p.idx]};display:inline-block"></span> ${esc(p.name)}${(G.online||G.isView) && p.kind!=='bot' && p.idx!==viewerIdx() ? (seatOnline(p.idx)?'':' (away)') : ''}${p.standIn?' (bot standing in)':''} \u00B7 \u26A1${p.energy} \u00B7 ${p.hand.length} in hand \u00B7 ${p.deck.length} in deck</span>`).join('')}
         </div>
         <p class="tiny muted" style="margin:0">Press and hold any card (or right-click it) to read it in full, with what its words mean.</p>
-        <button class="btn" data-act="theme">Switch light / dark</button>
-        <button class="btn" data-act="toggleanim">Ability animations: ${LIB.settings.anim===false?'off':'on'}</button>
         ${G.online || G.isView ? `
         <button class="btn" data-act="home">Main menu <span class="muted tiny">(the game carries on)</span></button>
         <button class="btn danger" data-on="endgame">${ON.role==='host' ? 'End the game for everyone' : 'Leave the game'}</button>` : `
         <button class="btn" data-act="begin">Restart with the same setup</button>
         <button class="btn danger" data-act="home">Quit to menu</button>`}
-      </div></div>`;
+      </div>`}</div>`;
   }
 
+  if(UI.sheet==='chat' && G && inRoom()){
+    out += `<div class="scrim" data-act="closesheet"></div><div class="sheet chat-sheet">
+      <div class="sheet-head"><h3>Chat</h3><button class="btn sm ghost" data-act="closesheet">Close</button></div>
+      ${chatPanelHTML('sheet')}</div>`;
+  }
   if(UI.sheet==='grave' && G) out += graveSheetHTML();
   if(UI.sheet==='sandbox' && G && G.sandbox) out += sandboxSheetHTML();
 
   if(UI.sheet==='peek' && UI.peek) out += inspectSheetHTML(UI.peek);
   return out;
+}
+
+/* --- settings, in the game menu ---------------------------------------------
+   Every on/off choice about how the game looks and moves, one row shape each.
+   They're kept with the library's settings in this browser. */
+const PREFS = [
+  ['anim',     'Ability animations', 'Beams, crumbling cards, Energy flying in.'],
+  ['follow',   'Follow other players\u2019 reveals', 'Zoom in on each card as it\u2019s turned over, and on what it affects.'],
+  ['yourturn', '\u201CYour Turn\u201D banner', 'A large banner when it\u2019s your turn to reveal.'],
+  ['spin',     'Planets turn by themselves', 'You can always spin them by hand.']
+];
+const prefOn = k => !(LIB && LIB.settings && LIB.settings[k]===false);
+/** Set one, here and in your own library when a replay or the lesson has borrowed LIB. */
+function setPref(k, v){
+  [LIB, UI.rp && UI.rp.saved, typeof TUT!=='undefined' && TUT.saved].forEach(l=>{ if(l && l.settings) l.settings[k] = v; });
+  saveSoon();
+}
+function settingsBodyHTML(){
+  const theme = document.documentElement.dataset.theme || '';
+  const calm = typeof window.matchMedia==='function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  return `<div class="stack settings-body">
+    <div class="set-row"><span class="set-txt"><b>Appearance</b><span>Menus and sheets; the board is always dark.</span></span>
+      <span class="set-seg" role="group" aria-label="Appearance">${[['','Auto'],['light','Light'],['dark','Dark']].map(([v,l])=>`<button class="chip ${theme===v?'on':''}" aria-pressed="${theme===v}" data-act="settheme" data-v="${v}">${l}</button>`).join('')}</span></div>
+    ${PREFS.map(([k,l,d])=>{
+      const needs = k==='follow' && !prefOn('anim');
+      return `<button class="set-row" role="switch" aria-checked="${prefOn(k)}" data-act="pref" data-v="${k}" ${needs?'disabled':''}>
+        <span class="set-txt"><b>${l}</b><span>${needs?'Needs ability animations switched on.':d}</span></span><span class="set-sw" aria-hidden="true"></span></button>`; }).join('')}
+    ${calm?'<p class="tiny muted" style="margin:0">This device asks for reduced motion, so animations stay off whatever is set here.</p>':''}
+  </div>`;
+}
+
+/* --- "Your Turn" ------------------------------------------------------------
+   In the reveal phase, when it's this device's player to turn cards over: one
+   large banner across the top. A tap puts it away; so does turning a card. */
+const turnTag = () => G ? (G.gameId||'')+':'+(G.epoch||0)+':'+G.round+':'+G.revealer : '';
+function yourTurnHTML(){
+  const p = G && currentPlayer();
+  if(!p || G.phase!=='reveal' || G.over || G.tutorial || UI.rp || p.kind!=='human' || !myTurn() || !prefOn('yourturn')) return '';
+  if(G.choice || UI.transition || UI.gate || UI.flipAnim || G.flipping || UI.ytSeen===turnTag()) return '';
+  const n = faceDownOf(p).length;
+  return `<button class="your-turn" data-ak="yt:${turnTag()}" data-act="ytgo" style="--pc:${PCOLORS[p.idx]}" aria-live="assertive" aria-label="Your turn. Tap to dismiss.">
+    <span class="yt-txt"><b>Your Turn</b><span>${n ? `Turn over your ${n===1?'card':n+' cards'}${n>1?', in any order':''}` : 'Rearrange or activate, then End turn'}</span></span>
+    <span class="yt-x" aria-hidden="true">\u2715</span></button>`;
 }
 
 /* --- inspecting a card ----------------------------------------------------
@@ -6246,8 +7071,13 @@ function peekActHTML(card){
 
 function viewRules(){
   return `${topbar('How it plays')}
-  <div class="page stack">
-    <p>Each round every player draws a card and gains ${RULES.energyPerRound} Energy, then plays cards face down onto planets. When the round flips over, cards pay their cost and fire their ability. After ${LIB.settings.rounds} rounds, whoever holds the most planets wins.</p>
+  <div class="page stack">${rulesBodyHTML()}</div>`;
+}
+/** The rules, for the Full rules page and the in-game menu's Rules tab. */
+function rulesBodyHTML(){
+  const rounds = (G && G.rounds) || LIB.settings.rounds || RULES.rounds;
+  return `
+    <p>Each round every player draws a card and gains ${RULES.energyPerRound} Energy, then plays cards face down onto planets. When the round flips over, cards pay their cost and fire their ability. After ${rounds} rounds, whoever holds the most planets wins.</p>
 
     <div class="section-head"><h3>A round, step by step</h3></div>
     <ol class="stack tiny" style="padding-left:18px;gap:8px">
@@ -6336,8 +7166,7 @@ function viewRules(){
       <div>A passive that needs a choice from a player other than the one taking their turn shows its choice on the shared screen.</div>
       <div>If an ability drains you below a card's cost, that card fizzles into the graveyard when it flips.</div>
       <div>Energy carries over between rounds.</div>
-    </div>
-  </div>`;
+    </div>`;
 }
 
 /* --- STUDIO ---------------------------------------------------- */
@@ -7102,7 +7931,8 @@ function sortFilterCards(items, scope, get){
   const key = {
     name:  c=>0,
     cost:  c=>c.cost|0,
-    power: c=>c.power|0
+    power: c=>c.power|0,
+    rarity:c=>RARITY_RANK[rarityOf(c)]
   }[st.sort] || (c=>0);
   return keep.sort((a,b)=>{ const A=get(a), B=get(b);
     return (key(A)-key(B))*st.dir || A.name.localeCompare(B.name)*(st.sort==='name'?st.dir:1); });
@@ -7116,7 +7946,7 @@ function cardSortBarHTML(scope, shown, total){
   const chip = (k, lbl, on) => `<button class="chip ${on?'on':''}" data-act="cfchip" data-scope="${scope}" data-v="${k}" aria-pressed="${!!on}">${lbl}</button>`;
   return `<div class="cf-bar">
     <div class="cf-row"><span class="cf-lbl">Sort</span>
-      ${sortBtn('name','Name')}${sortBtn('cost','\u26A1 Cost')}${sortBtn('power','\u{1F4AA} Power')}
+      ${sortBtn('name','Name')}${sortBtn('cost','\u26A1 Cost')}${sortBtn('power','\u{1F4AA} Power')}${scope==='tokens'?'':sortBtn('rarity','Rarity')}
       <span class="spacer" style="flex:1"></span>
       <button class="chip ${n?'on':''}" data-act="cfopen" data-scope="${scope}" aria-expanded="${!!st.open}">Filter${n?` \u00B7 ${n}`:''}</button>
     </div>
@@ -7195,7 +8025,7 @@ function planetStudio(){
 
   const list = `<div class="list">${arr.map(p=>`
     <button class="list-item ${sel&&p.id===sel.id?'on':''}" data-act="pickplanet" data-id="${p.id}">
-      <span class="thumb" style="background:${p.hue||'#333'}">${artHTML(p.art,p.name)}</span>
+      <span class="thumb p3-thumb">${p3ThumbHTML(p)}</span>
       <span class="nm">${esc(p.name)}<small>${p.slots.map(s=>condShort(s.cond)+' '+rewText(s.rew)).join(' \u00B7 ')}</small></span>
     </button>`).join('')}</div>`;
 
@@ -7232,16 +8062,16 @@ function planetStudio(){
   return `${list}${add}
   <div class="card-panel stack">
     <div class="row">
-      <div class="orb" style="--po:${sel.hue};width:52px;height:52px;font-size:24px">${artHTML(sel.art,sel.name)}</div>
       <label class="field" style="flex:1;min-width:140px"><span>Name</span><input type="text" data-pbind="name" value="${esc(sel.name)}"></label>
     </div>
     <div class="row">
-      <label class="field" style="flex:1"><span>Art</span><input type="text" data-pbind="artemoji" value="${sel.art&&sel.art.t==='emoji'?esc(sel.art.v):''}"></label>
+      <label class="field" style="flex:1"><span>Icon, where 3D can\u2019t run</span><input type="text" data-pbind="artemoji" value="${sel.art&&sel.art.t==='emoji'?esc(sel.art.v):''}"></label>
       <label class="field" style="width:92px"><span>Glow</span><input type="text" data-pbind="hue" value="${esc(sel.hue||'#4fd6b0')}"></label>
       <label class="btn sm">Upload<input type="file" accept="image/*" data-up="planet" hidden></label>
     </div>
     <div class="stack" style="gap:8px">${slots}</div>
-  </div>`;
+  </div>
+  ${planetModelHTML(sel)}`;
 }
 
 /* --- DECKS ----------------------------------------------------- */
@@ -7672,7 +8502,7 @@ document.addEventListener('click', e=>{
     case 'tutexit': tutLeave(t.dataset.v==='online' ? 'online' : 'title'); break;
     case 'go': UI.screen = t.dataset.screen; UI.sheet=null; render(); break;
     case 'tab': studioTab = t.dataset.v; render(); break;
-    case 'sheet': UI.sheet = t.dataset.v; render(); break;
+    case 'sheet': UI.sheet = t.dataset.v; if(UI.sheet==='chat') CH.unread = 0; render(); if(UI.sheet==='chat'){ chatScroll(); const n = document.querySelector('[data-chat="draft"]'); if(n && matchMedia('(hover:hover)').matches) n.focus(); } break;
     case 'closesheet': UI.sheet=null; UI.peek=null; UI.peekStack=[]; render(); break;
     case 'peekdef': inspectDef(t.dataset.id); break;
     case 'histopen': UI.histId = t.dataset.id; UI.sheet = 'hist'; render(); break;
@@ -7725,6 +8555,9 @@ document.addEventListener('click', e=>{
     case 'rplog': UI.sheet = 'rplog'; render(); break;
     case 'rpplay': if(UI.rp){ UI.rp.playing = !UI.rp.playing; UI.rp.err = ''; render(); if(UI.rp.playing) rpSchedule(0); } break;
     case 'rpstep': if(UI.rp){ UI.rp.step = true; rpSchedule(0); } break;
+    case 'menutab': UI.menuTab = t.dataset.v; render(); { const sh = document.querySelector('.menu-sheet'); if(sh) sh.scrollTop = 0; } break;
+    case 'rpback': if(UI.rp) rpSeek((UI.rp.target!=null ? UI.rp.target : UI.rp.i) - 1); break;
+    case 'rpfwd': if(UI.rp) rpSeek((UI.rp.target!=null ? UI.rp.target : UI.rp.i) + 1); break;
     case 'rpspeed': if(UI.rp){ const sp = [1,2,4]; UI.rp.speed = UI.rpSpeed = sp[(sp.indexOf(UI.rp.speed)+1)%sp.length]; render(); } break;
     case 'rpseat': if(UI.rp){ UI.rp.seat = +t.dataset.i; UI.reviewSeat = UI.rp.seat; render(); } break;
     case 'rpexit': stopReplay(); break;
@@ -7800,7 +8633,7 @@ document.addEventListener('click', e=>{
     }
 
     /* reveal */
-    case 'flip': if(!p) break; UI.justFlipped=null; dispatch({t:'flip', seat:p.idx, uid:t.dataset.uid}); break;
+    case 'flip': if(!p) break; UI.justFlipped=null; UI.ytSeen = turnTag(); if(G.isView) UI.flipAsk = t.dataset.uid; dispatch({t:'flip', seat:p.idx, uid:t.dataset.uid}); break;
     case 'activate': {
       if(!p) break;
       const r = dispatch({t:'activate', seat:p.idx, uid:t.dataset.uid});
@@ -7809,7 +8642,11 @@ document.addEventListener('click', e=>{
     }
     case 'endreveal': endRevealTap(); break;
     case 'toggleanim': LIB.settings.anim = LIB.settings.anim===false; saveSoon(); if(LIB.settings.anim===false) fxReset(); render(); break;
-    case 'autoflip': autoFlipAll(); break;
+    case 'pref': { const k = t.dataset.v; setPref(k, !prefOn(k)); if(k==='anim' && !prefOn('anim')) fxReset(); if(k==='follow' && !prefOn('follow')) camReset(); render(); break; }
+    case 'settheme': { const v = t.dataset.v; if(v) document.documentElement.dataset.theme = v; else delete document.documentElement.dataset.theme;
+      try{ localStorage.setItem(KEY+'.theme', v); }catch(err){} render(); break; }
+    case 'ytgo': UI.ytSeen = turnTag(); render(); break;
+    case 'autoflip': UI.ytSeen = turnTag(); autoFlipAll(); break;
     case 'peekboard': UI.peekBoard = !UI.peekBoard; render(); break;
     case 'pickdiscard': dispatch({t:'choose', seat:uiSeat(), uid:t.dataset.uid}); break;
     case 'pickplayer': dispatch({t:'choose', seat:uiSeat(), i:+t.dataset.i}); break;
@@ -7820,6 +8657,7 @@ document.addEventListener('click', e=>{
     case 'sbenergy': dispatch({t:'sandbox', seat:sbSeat(), op:'energy', i:+t.dataset.i, v:+t.dataset.v}); break;
     case 'sbdraw': dispatch({t:'sandbox', seat:sbSeat(), op:'draw', i:+t.dataset.i}); break;
     case 'sbplayer': UI.sbPlayer = +t.dataset.i; render(); break;
+    case 'mkind': case 'mrandom': case 'mreset': modelAct(a, t.dataset.v); break;
     case 'cfsort': { const st = cfState(t.dataset.scope); const k = t.dataset.v;
       if(st.sort===k) st.dir = -st.dir; else { st.sort = k; st.dir = k==='name' ? 1 : -1; }
       render(); break; }
@@ -8041,6 +8879,7 @@ function onEdit(e, isChange){
     const pv = $('#preview'); if(pv) pv.innerHTML = cardHTML(previewInstance(sel,0),false,false,true);
     saveSoon(); if(isChange) render(); return;
   }
+  if(d.mbind){ modelEdit(d.mbind, el); return; }
   if(d.pbind){
     const sel = selectedPlanet(); if(!sel) return;
     if(d.pbind==='name') sel.name = el.value;
@@ -8117,6 +8956,7 @@ function onEdit(e, isChange){
     const k = d.k, v = parseInt(el.value,10);
     LIB.settings[k] = v;
     if(k==='players'){
+      Object.assign(LIB.settings, tableDefaults(v));
       for(let i=0;i<v;i++){
         if(!LIB.settings.kinds[i]) LIB.settings.kinds[i] = i===0?'human':'bot';
         if(!LIB.settings.deckOf[i]) LIB.settings.deckOf[i] = LIB.decks[Math.min(i,LIB.decks.length-1)].id;
@@ -8447,6 +9287,8 @@ function onMessage(m){
   if(m.sys==='error'){ console.warn('relay:', m.why); return; }
   const d = m.data;
   if(!d || typeof d!=='object') return;
+  if(d.t==='chat'){ chatReceive(m.from, d); return; }
+  if(d.t==='chathist'){ if(!isHost() && m.from===0) chatHistory(d.list); return; }
   if(isHost()) hostReceive(m.from, d); else guestReceive(d);
 }
 
@@ -8455,7 +9297,7 @@ function onMessage(m){
 function defaultLobby(n){
   const decks = LIB.decks;
   return { seats: Array.from({length:n}, (_,i)=>({deck:(LIB.settings.deckOf[i] && decks.some(d=>d.id===LIB.settings.deckOf[i])) ? LIB.settings.deckOf[i] : decks[Math.min(i, decks.length-1)].id})),
-           planets: LIB.settings.planets||5, rounds: LIB.settings.rounds||6,
+           planets: tableDefaults(n).planets, rounds: tableDefaults(n).rounds,
            turnTimer: LIB.settings.turnTimer||0, choiceTimer: LIB.settings.choiceTimer||30, sandbox: false, mulligan: LIB.settings.mulligan!==false,
            private: false, sharedDeck: !!LIB.settings.sharedDeck, sharedDeckId: (decks.some(d=>d.id===LIB.settings.sharedDeckId) ? LIB.settings.sharedDeckId : decks[0].id) };
 }
@@ -8471,6 +9313,8 @@ function hostSync(){
 }
 function hostReceive(from, d){
   if(d.t==='hello'){
+    const hist = chatList();
+    if(hist.length) relay({data:{t:'chathist', list:hist.slice(-CHAT_KEEP)}}, from);
     if(G && G.online){ ON.sent[from] = null; hostBroadcast(); }
     else relay({data:lobbyPayload()}, from);
     return;
@@ -8627,6 +9471,7 @@ function guestReceive(d){
   if(d.t==='view'){ guestView(d); return; }
   if(d.t==='clock'){ ON.timers = d.timers; ON.timersAt = Date.now(); return; }
   if(d.t==='nope'){
+    UI.flipAsk = null;
     if(d.why==='busy') return;                          // a tap during a beat: nothing to say
     toast(d.why==='turn' ? 'Not your turn.' : d.why==='choice' ? 'Answer the open choice first.' : 'That move didn’t go through.');
     return;
@@ -8682,8 +9527,10 @@ function guestView(d){
     clearTimeout(ON.flipT);
     ON.flipT = setTimeout(()=>{ if(UI.flipAnim===flip){ UI.flipAnim = null; render(); } }, FLIP_MS);
   }
+  if(flip) UI.flipAsk = null;
   if(G.over) recordGame();             // a guest keeps its own record too
   render();
+  if(onBoard){ const aim = evs.filter(e=>e.k==='aim').pop(); if(aim) camAim(aim.at); }
   if(onBoard) evs.forEach(e=>{
     if(e.k==='beam' && e.to && e.to.length){
       const ctx = {uid:e.from, owner:e.seat};
@@ -8918,12 +9765,86 @@ function viewLobby(){
     </div>
     <div class="lobby-seats">${rows}</div>
     ${host ? lobbyInviteHTML() : ''}
+    ${chatPanelHTML('lobby')}
     ${settings}
     ${host
       ? `<button class="btn primary wide" data-on="start" ${others?'':'disabled'}>${others ? 'Start the game' : 'Waiting for someone to join…'}</button>
          ${others && others < n-1 ? `<p class="tiny muted" style="margin:-4px 0 0;text-align:center">Empty seats are played by bots.</p>` : ''}`
       : `<div class="net-wait"><span class="spinner"></span>Waiting for ${esc(seatName(0))} to start…</div>`}
     <button class="btn ghost" data-on="leave">${host?'Close the room':'Leave the room'}</button>
+  </div>`;
+}
+
+/* --- chat ------------------------------------------------------------------
+   Everyone in a room can talk, in the lobby and during the game. A line goes
+   straight to every other seat through the relay (to:'all'); the host keeps
+   the room's history and hands it to anyone who joins or comes back. The
+   relay names the sender's seat, so nobody can speak as someone else. */
+const CHAT_MAX = 200, CHAT_KEEP = 60, CHAT_GAP_MS = 700;
+const CHAT_QUICK = ['Good luck!', 'Nice play!', 'Hmm\u2026', 'Oops', 'Well played', 'GG'];
+const CH = { code:null, list:[], unread:0, draft:'', lastSent:0, seq:0 };
+function chatList(){
+  if(CH.code!==ON.code){ CH.code = ON.code; CH.list = []; CH.unread = 0; CH.draft = ''; }
+  return CH.list;
+}
+const chatClean = t => String(t==null ? '' : t).replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, '').replace(/\s+/g, ' ').trim().slice(0, CHAT_MAX);
+/** Is the chat on screen right now (so a new line isn't "unread")? */
+const chatOpen = () => (UI.screen==='online' && inRoom() && ON.lobby && !(G && (G.online || G.isView) && !G.over && UI.screen==='game')) || UI.sheet==='chat';
+function chatAdd(seat, text, at, id){
+  const list = chatList();
+  if(id && list.some(x=>x.id===id)) return false;
+  list.push({id: id || (seat+':'+Date.now().toString(36)+':'+(CH.seq++)), seat, name: seatName(seat), text, at: at || Date.now()});
+  if(list.length > CHAT_KEEP) list.splice(0, list.length - CHAT_KEEP);
+  return true;
+}
+function chatSend(text){
+  text = chatClean(text);
+  if(!text || !inRoom()) return false;
+  if(Date.now() - CH.lastSent < CHAT_GAP_MS){ toast('Slow down a little.'); return false; }
+  const id = ON.seat+':'+Date.now().toString(36)+':'+(CH.seq++);
+  if(!relay({data:{t:'chat', text, id}}, 'all')){ toast('Not connected \u2014 the message wasn\u2019t sent.'); return false; }
+  CH.lastSent = Date.now();
+  chatAdd(ON.seat, text, Date.now(), id);
+  CH.draft = '';
+  render(); chatScroll();
+  return true;
+}
+function chatReceive(from, d){
+  if(!Number.isInteger(from)) return;
+  const text = chatClean(d.text);
+  if(!text) return;
+  if(!chatAdd(from, text, Date.now(), typeof d.id==='string' ? d.id.slice(0, 40) : null)) return;
+  if(!chatOpen()){
+    CH.unread++;
+    toast(`\u{1F4AC} ${seatName(from)}: ${text.length > 60 ? text.slice(0, 58)+'\u2026' : text}`);
+  }
+  render(); chatScroll();
+}
+function chatHistory(list){
+  if(!Array.isArray(list)) return;
+  list.slice(-CHAT_KEEP).forEach(x=>{ const t = x && chatClean(x.text); if(t && Number.isInteger(x.seat)) chatAdd(x.seat, t, x.at, typeof x.id==='string' ? x.id.slice(0,40) : null); });
+  chatList().sort((a,b)=>a.at-b.at);
+  render(); chatScroll();
+}
+function chatScroll(){ document.querySelectorAll('.chat-log').forEach(el=>{ el.scrollTop = el.scrollHeight; }); }
+/** The conversation and a box to type in: a card in the lobby, a sheet in the game. */
+function chatPanelHTML(where){
+  const list = chatList();
+  if(chatOpen()) CH.unread = 0;
+  const rows = list.map(m=>{
+    const mine = m.seat===ON.seat;
+    return `<div class="chat-msg ${mine?'mine':''}" style="--pc:${PCOLORS[m.seat]||'#999'}">
+      <span class="chat-who"><span class="dot"></span>${esc(mine ? 'You' : m.name)}<time>${new Date(m.at).toLocaleTimeString([], {hour:'numeric', minute:'2-digit'})}</time></span>
+      <span class="chat-text">${esc(m.text)}</span></div>`;
+  }).join('');
+  return `<div class="chat ${where==='sheet'?'in-sheet':'card-panel'}">
+    ${where==='sheet' ? '' : '<h3 class="op-h">Chat</h3>'}
+    <div class="chat-log" role="log" aria-live="polite" aria-label="Chat">${rows || '<p class="tiny muted chat-empty">No messages yet. Say hello!</p>'}</div>
+    <div class="chat-quick" role="group" aria-label="Quick messages">${CHAT_QUICK.map(q=>`<button class="chip" data-on="chatquick" data-v="${esc(q)}">${esc(q)}</button>`).join('')}</div>
+    <div class="chat-compose">
+      <input data-chat="draft" maxlength="${CHAT_MAX}" placeholder="Message everyone in the room" aria-label="Message" autocomplete="off" enterkeyhint="send" value="${esc(CH.draft)}">
+      <button class="btn primary sm" data-on="chatsend">Send</button>
+    </div>
   </div>`;
 }
 
@@ -8949,6 +9870,8 @@ document.addEventListener('click', e=>{
   if(!t) return;
   const a = t.dataset.on;
   switch(a){
+    case 'chatsend': { const el = document.querySelector('[data-chat="draft"]'); chatSend(el ? el.value : CH.draft); const n = document.querySelector('[data-chat="draft"]'); if(n) n.focus(); break; }
+    case 'chatquick': chatSend(t.dataset.v); break;
     case 'open': ON.error = ''; UI.screen = 'online'; UI.sheet = null; render(); break;
     case 'host': if(!onlineName()) return askName(); createRoom(UI.onSeats||2); break;
     case 'join': if(!onlineName()) return askName(); ON.role = 'guest'; joinRoom(ON.joinCode); break;
@@ -9090,7 +10013,7 @@ function recordGame(){
    go straight away (offline, or a server without the log yet) waits in this
    browser (MATCHQ_KEY) and goes the next time the page is open and online. */
 const MATCHQ_KEY = KEY + '.matchq', MATCHQ_MAX = 12;
-const GAME_VERSION = '0.9.6';
+const GAME_VERSION = '0.9.8';
 /** A game with a bot in a seat. Those stay in the history but not in the record or the stats. */
 function isVsBots(g){ return !!(g && (g.players||[]).some(p=>p && p.bot)); }
 function matchEntry(){
@@ -9277,6 +10200,7 @@ function stopReplay(quiet){
   const rp = UI.rp;
   if(!rp) return;
   clearTimeout(UI.rpT);
+  UI.turbo = false;
   fxReset();
   G = null; LIB = rp.saved; RP_LIB_SWAPPED = false;
   UI.rp = null; UI.replaying = false; UI.sheet = null; UI.review = false;
@@ -9288,9 +10212,15 @@ const rpUIBusy = () => !!(UI.transition || UI.flipAnim || UI.animLock || UI.fxWa
 function rpTick(){
   const rp = UI.rp;
   if(!rp || !UI.replaying || UI.screen!=='game' || !G) return;
-  if(!rp.playing && !rp.step) return;
-  if(rp.i >= rp.cmds.length){ rp.playing = false; rp.step = false; render(); return; }
-  if(rpUIBusy()){ rp.idleSince = null; rpSchedule(120); return; }
+  const seeking = rp.target!=null;
+  if(seeking && rp.i >= rp.target){
+    /* let the moves already made finish resolving before drawing */
+    if(rpUIBusy() && (rp.settle = (rp.settle||0) + 1) < 500){ rpSchedule(0); return; }
+    rp.settle = 0; rpLanded(); return;
+  }
+  if(!rp.playing && !rp.step && !seeking) return;
+  if(rp.i >= rp.cmds.length){ rp.playing = false; rp.step = false; if(seeking) rpLanded(); else render(); return; }
+  if(rpUIBusy()){ rp.idleSince = null; rpSchedule(seeking ? 0 : 120); return; }
   if(rp.idleSince==null) rp.idleSince = Date.now();
   let cmd = rp.cmds[rp.i];
   while(cmd && cmd.t==='standin'){ rp.i++; cmd = rp.cmds[rp.i]; }    // a bot taking a seat over changes nobody's cards
@@ -9298,18 +10228,52 @@ function rpTick(){
   const why = cmdCheck(cmd);
   if(why==='busy' || (why==='choice' && cmd.t!=='choose')){
     rp.waits = (rp.waits||0) + 1;
-    if(rp.waits < 200){ rpSchedule(150); return; }
+    if(rp.waits < (seeking ? 2000 : 200)){ rpSchedule(seeking ? 0 : 150); return; }
   }
-  if(why && why!=='busy' && why!=='choice'){ rp.err = `The replay stopped at step ${rp.i+1}: that move no longer fits (${why}). The library or rules may have changed since this game.`; rp.playing = false; render(); return; }
-  const wait = rp.step ? 0 : (RP_PACE[cmd.t]||600)/rp.speed - (Date.now() - rp.idleSince);
+  if(why && why!=='busy' && why!=='choice'){ if(seeking) rpLanded(); rp.err = `The replay stopped at step ${rp.i+1}: that move no longer fits (${why}). The library or rules may have changed since this game.`; rp.playing = false; render(); return; }
+  const wait = (rp.step || seeking) ? 0 : (RP_PACE[cmd.t]||600)/rp.speed - (Date.now() - rp.idleSince);
   if(wait > 0){ rpSchedule(wait); return; }
   UI.rpApplying = true;
   let r;
   try{ r = dispatch(cmd); } finally{ UI.rpApplying = false; }
-  if(!r.ok){ rp.err = `The replay stopped at step ${rp.i+1} (${r.why}).`; rp.playing = false; render(); return; }
+  if(!r.ok){ if(seeking) rpLanded(); rp.err = `The replay stopped at step ${rp.i+1} (${r.why}).`; rp.playing = false; render(); return; }
   rp.i++; rp.waits = 0; rp.idleSince = null; rp.step = false;
   render();
-  rpSchedule(60);
+  rpSchedule(seeking ? 0 : 60);
+}
+/** The game as it stood before the replay's first move (its setup, rebuilt). */
+function rpRebuild(){
+  const st = UI.rp.file.replay.setup;
+  fxReset();
+  newGame({seed:st.seed, players:st.players, kinds:st.kinds, names:st.names, emojis:st.emojis, deckOf:st.deckOf, sharedDeck:!!st.sharedDeck, sharedDeckId:st.sharedDeckId,
+           planets:st.planets, rounds:st.rounds, mulligan:st.mulligan, forceSimul:!!st.simul, sandbox:!!st.sandbox, online:false});
+  G.gameId = 'replay';
+  UI.introSeen = G.gameId;
+}
+/** Jump to just before move `to` (0 = the start): forward from here, or
+    back to the start and forward again — flat out, then drawn once. Holding
+    an arrow key just moves the target. */
+function rpSeek(to){
+  const rp = UI.rp;
+  if(!rp || !G) return;
+  to = Math.max(0, Math.min(rp.cmds.length, to));
+  rp.playing = false; rp.step = false; rp.err = '';
+  const goingBack = to < rp.i;
+  rp.target = to;
+  if(UI.turbo && !goingBack) return;            // already on its way: it will go on to the new target
+  clearTimeout(UI.rpT);
+  UI.turbo = true;
+  UI.transition = null; UI.roundScreen = null; UI.roundGo = null; UI.dice = null; UI.intro = null; UI.introGo = null; UI.flipAnim = null; UI.sheet = null;
+  if(goingBack){ rp.i = 0; rpRebuild(); }
+  rpSchedule(0);
+}
+function rpLanded(){
+  const rp = UI.rp;
+  rp.target = null;
+  UI.turbo = false;
+  fxReset();
+  if(G) UI.fx.seen = {};                        // nothing ticks up from where the seek started
+  render();
 }
 function replayBarHTML(){
   const rp = UI.rp;
@@ -9321,9 +10285,10 @@ function replayBarHTML(){
     <div class="rp-row">
       <span class="rp-tag">▶ Replay</span>
       <button class="icon-btn" data-act="rpplay" aria-label="${rp.playing?'Pause':'Play'}" ${done?'disabled':''}>${rp.playing?'⏸':'▶'}</button>
-      <button class="icon-btn" data-act="rpstep" aria-label="One step" ${done||rp.playing?'disabled':''}>⏭</button>
+      <button class="icon-btn" data-act="rpback" aria-label="One step back (\u2190)" title="One step back (\u2190)" ${rp.i<=0?'disabled':''}>⏮</button>
+      <button class="icon-btn" data-act="rpstep" aria-label="One step (\u2192)" title="One step (\u2192)" ${done||rp.playing?'disabled':''}>⏭</button>
       <button class="chip" data-act="rpspeed" aria-label="Speed">${rp.speed}×</button>
-      <span class="rp-step">${done ? 'End of the game' : `Step ${rp.i+1} of ${rp.cmds.length}`}</span>
+      <span class="rp-step">${done ? 'End of the game' : `Step ${rp.i+1} of ${rp.cmds.length}`}<span class="rp-keys"> \u00B7 \u2190 \u2192 to step, Shift for 10</span></span>
       <span class="spacer" style="flex:1"></span>
       <button class="btn sm ghost" data-act="rpexit">Exit</button>
     </div>
@@ -9868,6 +10833,8 @@ document.addEventListener('change', e=>{ if(e.target.dataset && e.target.dataset
 document.addEventListener('input', e=>{ if(e.target.dataset && e.target.dataset.au==='q'){ AU.q = e.target.value; render(); } });
 /* the match search asks the server, a moment after typing stops */
 document.addEventListener('input', e=>{ if(e.target.dataset && e.target.dataset.am==='q'){ AM.q = e.target.value; clearTimeout(AM.qT); AM.qT = setTimeout(()=>{ AM.list = null; AM.next = null; amLoad(); }, 400); } });
+document.addEventListener('input', e=>{ if(e.target.dataset && e.target.dataset.chat==='draft') CH.draft = e.target.value; });
+document.addEventListener('keydown', e=>{ if(e.key==='Enter' && !e.isComposing && e.target.dataset && e.target.dataset.chat==='draft'){ e.preventDefault(); chatSend(e.target.value); } });
 document.addEventListener('input', e=>{ const k = e.target.dataset && e.target.dataset.so; if(!k) return;
   if(k==='q') soSearch(e.target.value); else if(k==='draft') SO.draft = e.target.value; });
 document.addEventListener('keydown', e=>{ if(e.key==='Enter' && e.target.dataset && e.target.dataset.so==='draft'){ e.preventDefault(); soComment(); } });
@@ -10649,10 +11616,10 @@ const TUTOR_PAGES = [
   {h:'Planets and card slots', b:()=>`
     <div class="tut-planet" aria-hidden="true">
       <div class="tp-name"><span class="tut-orb sm" style="--o:#4fd6b0"></span> Dirge Winds</div>
-      <div class="tp-row"><span class="tp-slot"></span><span class="tp-slot"></span><span class="tp-slot"></span></div>
       <div class="tp-row rules">${tutRule({stat:'power',op:'>=',val:6},{type:'energy',amount:1})}${tutRule({stat:'cost',op:'<=',val:2},{type:'energy',amount:2})}${tutRule({stat:'power',op:'>=',val:8},{type:'draw',amount:1})}</div>
       <div class="tp-row"><span class="tp-slot mine"></span><span class="tp-slot mine"></span><span class="tp-slot mine"></span></div>
-      <div class="tp-legend"><span>Rival’s slots above</span><span>yours below</span></div>
+      <div class="tp-row"><span class="tp-slot"></span><span class="tp-slot"></span><span class="tp-slot"></span></div>
+      <div class="tp-legend"><span>Your slots on top</span><span>your Rival’s underneath</span></div>
     </div>
     <p>Each planet has <b>three card slots for every player</b>, one card per slot. Your slots and your opponent’s are identical.</p>
     <p>Each slot has a <b>Condition</b> and a <b>Reward</b>. You may play <b>any card into any open slot</b> — the condition only decides whether the slot pays you.</p>`},
@@ -10791,6 +11758,16 @@ document.addEventListener('input', e=>{
   const k = e.target.dataset && e.target.dataset.pf;
   if(k==='user') UI.pfUser = e.target.value;
   if(k==='pass') UI.pfPass = e.target.value;
+});
+/* Replays: ← and → step back and forward (Shift: ten at a time), space plays or pauses. */
+document.addEventListener('keydown', e=>{
+  if(!UI.rp || UI.screen!=='game' || e.altKey || e.ctrlKey || e.metaKey) return;
+  const tag = (e.target && e.target.tagName) || '';
+  if(/^(INPUT|TEXTAREA|SELECT)$/.test(tag) || (e.target && e.target.isContentEditable)) return;
+  const rp = UI.rp, from = rp.target!=null ? rp.target : rp.i, n = e.shiftKey ? 10 : 1;
+  if(e.key==='ArrowLeft'){ e.preventDefault(); rpSeek(from - n); }
+  else if(e.key==='ArrowRight'){ e.preventDefault(); rpSeek(from + n); }
+  else if(e.key===' ' && tag!=='BUTTON'){ e.preventDefault(); if(rp.target==null && rp.i < rp.cmds.length){ rp.playing = !rp.playing; rp.err = ''; render(); if(rp.playing) rpSchedule(0); } }
 });
 document.addEventListener('keydown', e=>{
   if(e.key==='Enter' && e.target.dataset && (e.target.dataset.pf==='user' || e.target.dataset.pf==='pass')){ e.preventDefault(); signIn(UI.pfUser||'', UI.pfPass||'', false); }
