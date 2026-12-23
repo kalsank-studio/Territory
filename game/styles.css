@@ -1458,10 +1458,14 @@ body.dragging .tray-head,body.dragging .rail{opacity:.35}
 @media (prefers-reduced-motion:reduce){#app.intro-deal .cam > .planet{animation-duration:.01s}}
 
 /* --- the planet, and who's winning it, above every slot --- */
-.planet-head{position:relative;display:grid;grid-template-columns:84px minmax(0,1fr);align-items:center;gap:8px}
+.planet-head{position:relative;display:grid;grid-template-columns:84px minmax(0,1fr);grid-template-areas:"name name" "ball info";align-items:center;gap:4px 8px}
+.planet-head .planet-name{grid-area:name;position:relative;z-index:1;text-align:center;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;text-shadow:0 1px 4px rgba(4,14,16,.9);pointer-events:none}
+.planet-head .p3{grid-area:ball}
+.planet-head .planet-info{grid-area:info}
 .planet-info{position:relative;z-index:1;min-width:0;pointer-events:none;text-shadow:0 1px 4px rgba(4,14,16,.9)}
-.planet-name{font-size:14px;overflow-wrap:break-word}
-.planet-sub{line-height:1.25;margin-top:1px}
+/* always two lines' room, whatever it says, so every planet's slots start level */
+.planet-name{font-size:14.5px}
+.planet-sub{line-height:1.25;height:2.5em;display:flex;align-items:center}
 .planet-info .tally{margin-top:5px;gap:2px}
 .crown{width:14px;height:14px;flex:none;fill:var(--pc);filter:drop-shadow(0 0 4px color-mix(in srgb,var(--pc) 60%,transparent))}
 .crown-gap{width:14px;flex:none}
@@ -1484,7 +1488,9 @@ body.dragging .tray-head,body.dragging .rail{opacity:.35}
 .rs-orb .p3-still{transform:scale(1.02)}
 /* room to spare: the planet takes the middle, larger, over its name */
 @media (min-width:760px) and (min-height:880px){
-  .planet-head{grid-template-columns:1fr;justify-items:center;gap:4px;text-align:center}
+  .planet-head{grid-template-columns:minmax(0,1fr);grid-template-areas:"ball" "name" "info";justify-items:center;gap:4px;text-align:center}
+  .planet-head .planet-name{max-width:100%}
+  .planet-sub{height:auto;justify-content:center}
   .planet-head .p3{width:128px;height:128px}
   .planet-info{width:100%}
   .planet-name{font-size:16px}
@@ -1499,8 +1505,7 @@ body.dragging .tray-head,body.dragging .rail{opacity:.35}
 .sl-name{display:block;min-width:0;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:2px 9px;border-radius:7px;
   background:var(--pc);color:#06161a;font-weight:700;letter-spacing:-.005em}
 .sl-emo{margin-right:4px}
-.side.mine{padding:6px;margin:0 -4px;border:2px solid var(--pc);border-radius:14px;background:color-mix(in srgb,var(--pc) 11%,transparent);
-  box-shadow:0 0 18px -8px var(--pc)}
+.side.mine{padding:6px;margin:0 -4px;border:2px solid var(--pc);border-radius:14px}
 .side.mine .side-label{margin-bottom:1px}
 .side.mine .sl-name{font-size:13px}
 .sl-tag{margin-left:auto;flex:none;font-size:11px;font-weight:600;color:var(--ink)}
@@ -1577,3 +1582,18 @@ body.dragging .tray-head,body.dragging .rail{opacity:.35}
 .model-num > span{display:flex;justify-content:space-between;color:var(--ui-text)}
 .model-num output{color:var(--ui-dim);font-variant-numeric:tabular-nums}
 .model-num input{width:100%;accent-color:var(--ui-accent)}
+
+/* --- 0.9.9: the shared library's status, in the Studio --- */
+[data-sync]:empty{display:none}
+.sync-note{display:flex;align-items:center;gap:9px;padding:8px 12px;border-radius:var(--r-m);font-size:13.5px;line-height:1.4;
+  background:var(--ui-panel);border:1px solid var(--ui-line);color:var(--ui-text)}
+.sync-ico{flex:none;width:20px;height:20px;border-radius:50%;display:grid;place-items:center;font-size:12px;font-weight:800;line-height:1;
+  background:var(--ui-panel-2);border:1px solid var(--ui-line-2)}
+.sync-note.ok .sync-ico{background:var(--ui-accent);border-color:transparent;color:var(--ui-accent-ink)}
+.sync-note.warn{border-color:color-mix(in srgb,var(--energy) 60%,transparent);background:color-mix(in srgb,var(--energy) 12%,var(--ui-panel))}
+.sync-note.warn .sync-ico{background:var(--energy);border-color:transparent;color:#2b1a02}
+.sync-first{gap:8px;border-color:var(--ui-accent)}
+/* --- 0.9.9: the turn order, on the screen that opens a round --- */
+.ro-turn{justify-self:center;min-width:46px;padding:5px 8px;border-radius:99px;text-align:center;font-size:15px;font-weight:800;font-variant-numeric:tabular-nums;
+  border:1.5px solid color-mix(in srgb,var(--pc) 70%,transparent);color:var(--ink)}
+.ro-row.win .ro-turn{background:var(--pc);border-color:transparent;color:#06161a}

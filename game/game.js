@@ -347,8 +347,10 @@ let LIB = null;   // populated at boot, after the helpers below are defined
 var RP_LIB_SWAPPED = false;   // a replay has borrowed LIB: nothing it does is saved
 function save(){
   if(RP_LIB_SWAPPED) return;
+  save.ok = true;
   try{ localStorage.setItem(KEY, JSON.stringify(LIB)); }
-  catch(e){ console.warn('Could not save library', e); }
+  catch(e){ save.ok = false; console.warn('Could not save library', e); }
+  if(save.live) syncTouched(save.ok);        // section 11: an admin's edits go to every device
 }
 let saveTimer = null;
 function saveSoon(){ clearTimeout(saveTimer); saveTimer = setTimeout(save, 400); }
@@ -1730,6 +1732,7 @@ let UI = {             // transient view state
 /* Every held beat between phases uses the same duration, so the rhythm of a
    round is learnable rather than incidental. */
 const PAUSE = 1000;
+const ROUND_REST_MS = 2000;      // the finished board, before the next round's screen
 const FLIP_MS = 460;
 /** Seeking through a replay runs the game flat out: no beats, no animations,
     no drawing until it lands (UI.turbo). */
@@ -1824,6 +1827,7 @@ function newGame(opts){
     /* --- multiplayer-ready state ---------------------------------------- */
     seed, rng, botRng, uids,              // the streams above; same seed + same commands = same game
     simul: placementModeFor(s, players.map(p=>p.kind))==='simultaneous',
+    cycle: s.cycle!==false, first0: null,  // one roll, then the lead passes clockwise (false: the old roll every round)
     online: !!s.online,
     mulligans: s.mulligan!==false && !s.tutorial,   // one mulligan each, in round 1
     tutorial: !!s.tutorial,
@@ -1845,7 +1849,7 @@ function newGame(opts){
     seed, players:n, kinds: players.map(p=>p.kind), names: players.map(p=>p.name), emojis: players.map(p=>p.emoji||''),
     deckOf: players.map((p,i)=>(deckById(s.deckOf[i] || LIB.decks[0].id)||{}).id),
     sharedDeck: shared, sharedDeckId: shared ? sharedDef.id : null,
-    planets: planetCount, rounds: G.rounds, mulligan: G.mulligans, simul: G.simul, sandbox: G.sandbox,
+    planets: planetCount, rounds: G.rounds, mulligan: G.mulligans, simul: G.simul, sandbox: G.sandbox, cycle: G.cycle,
     lib: replayLibSnapshot(players.map((p,i)=>deckById(s.deckOf[i] || LIB.decks[0].id)).concat(shared ? [sharedDef] : []))
   };
 
@@ -1970,7 +1974,7 @@ function startRound(){
   if(G.round>1) logRound();
   G.pending = (G.pending||[]).filter(pk=>pk.until==null || pk.until===G.round);   // "this round" effects lapse
   G.phase = 'placement';
-  rollForFirst();
+  setFirst();
   G.order = turnOrder();
   G.turn = 0;
 
@@ -2407,7 +2411,22 @@ function activateCard(uid){
   const left = usesLeft(o.card);
   say(`${p.name} activates ${o.card.name}${a.cost?` (${a.cost}\u26A1)`:''}${a.uses!=null?` \u2014 ${left} use${left===1?'':'s'} left`:''}.`, p.idx);
   UI.peekBoard = false; UI.sheet = null;
-  runAbility(o.card, {owner:p.idx, planetIdx:o.planetIdx, slotIdx:o.slotIdx, uid}, null, 'activate');
+  const run = ()=>runAbility(o.card, {owner:p.idx, planetIdx:o.planetIdx, slotIdx:o.slotIdx, uid}, null, 'activate');
+  /* Whoever is watching sees the card itself first, lit up; then its ability
+     takes them on to what it affects (withBeams). */
+  emit('glow', {uid, seat:p.idx});
+  glowCard(uid, PCOLORS[p.idx]);
+  const lead = camCall([[o.planetIdx, p.idx, o.slotIdx]], true);
+  if(!lead){ run(); return; }
+  G.flipping = uid; UI.animLock = true;                     // nothing else moves meanwhile
+  render();
+  const game = G, epoch = G.epoch;
+  setTimeout(()=>{
+    if(G!==game || G.epoch!==epoch) return;
+    G.flipping = null; UI.animLock = false;
+    camLand();
+    run();
+  }, lead + CAM_LOOK_MS);
 }
 
 function autoFlipAll(){
@@ -2469,10 +2488,16 @@ function endOfRoundContinue(){
     pause('Final tally', 'Counting Power on every planet', finishGame);
     return;
   }
-  /* One screen opens every round: the round, who is winning what, and the
-     roll for who goes first (startRound -> rollForFirst -> showDice). */
+  /* Everyone has revealed: two seconds to take in the board. Then the screen
+     that opens the next round: who is winning what, and the turn order
+     (startRound -> setFirst -> showDice). */
   G.hold = true;
-  whenFxIdle(()=>{ G.hold = false; startRound(); });
+  const game = G, epoch = G.epoch;
+  whenFxIdle(()=>{
+    const go = ()=>{ if(G!==game || G.epoch!==epoch) return; G.hold = false; startRound(); };
+    const ms = tq(ROUND_REST_MS);
+    if(ms){ render(); setTimeout(go, ms); } else go();
+  });
 }
 function fireGameEnd(){
   G.fxQueue = [];
@@ -2621,7 +2646,7 @@ function autoResolveChoice(){
 }
 setInterval(()=>{ try{ if(typeof G!=='undefined' && G) tickTimer(); }catch(e){ console.warn(e); } }, 200);
 
-/* --- who goes first: a dice roll at the start of every round ---------------
+/* --- who goes first: a dice roll at the start of the game -------------------
    Everyone rolls a die; the highest goes first and play runs clockwise from
    them, for placing and for revealing. A tie for the top re-rolls (the log
    says how many times). The roll itself is decided at once — the dice on
@@ -2630,9 +2655,25 @@ setInterval(()=>{ try{ if(typeof G!=='undefined' && G) tickTimer(); }catch(e){ c
    income Energy and the turn timer. A tap skips to the end. */
 const DICE_ROLL_MS = Math.max(PAUSE * 0.9, 30), DICE_HOLD_MS = Math.max(PAUSE * 1.4, 30);   // the hold also lets the standings be read
 /** A saved game comes back with one copy of the shared pile per player: make them one pile again. */
+const ORDER_MS = Math.max(PAUSE * 2.4, 30);          // the turn-order screen: nothing to wait for, just read it
 function relinkSharedDeck(g){
   if(g && g.sharedDeck && !g.isView && g.players.length){ const d = g.players[0].deck; g.players.forEach(p=>{ p.deck = d; }); }
 }
+/** Who goes first this round. The dice decide once, in round 1; after that the
+    lead passes one seat clockwise each round, so everyone can see their turn
+    coming. (Games recorded before 0.9.9 rolled every round: G.cycle is off for
+    their replays.) */
+function setFirst(){
+  if(!G.cycle || G.round<=1 || G.first0==null){ rollForFirst(); G.first0 = (G.first - (G.round-1) % G.players.length + G.players.length) % G.players.length; return; }
+  G.first = firstIn(G.round);
+  G.dice = null;
+  const names = turnOrder().map(i=>G.players[i].name);
+  say(`Turn order: ${names.join(', ')}.`);
+}
+/** The seat that leads a given round. The lesson always lets you lead. */
+const firstIn = round => G.tutorial ? 0 : (G.first0 + round - 1) % G.players.length;
+/** Does this round open with the turn order rather than a roll? */
+const orderScreen = () => !!(G.cycle && G.round>1);
 function rollForFirst(){
   let rolls, best, rerolls = 0;
   if(G.tutorial){                                  // the lesson always lets you reveal first
@@ -2653,8 +2694,8 @@ function rollForFirst(){
 function showDice(){
   /* Only on a real screen; the headless tests have no layout to show it on. */
   if(typeof document==='undefined' || !(document.documentElement.getBoundingClientRect().width > 0) || UI.turbo) return;
-  if(G.round===1 && introWanted()){ showIntro(showDice); return; }
-  const game = G, epoch = G.epoch, spin = animOn();
+  if(G.round===1 && introWanted()){ showIntro(()=>{ showDice(); render(); }); return; }     // drawn straight away, so the roll is seen from the start
+  const game = G, epoch = G.epoch, spin = animOn() && !orderScreen();
   let done = false;
   clearInterval(UI.diceSpin); clearTimeout(UI.diceT);
   const finish = ()=>{
@@ -2680,7 +2721,7 @@ function showDice(){
       document.querySelectorAll('.die[data-rolling]').forEach(el=>{ el.innerHTML = pipsHTML(1 + uiRnd(6)); });
     }, 75);
     UI.diceT = setTimeout(land, DICE_ROLL_MS);
-  }else UI.diceT = setTimeout(finish, DICE_ROLL_MS + DICE_HOLD_MS);
+  }else UI.diceT = setTimeout(finish, orderScreen() ? ORDER_MS : DICE_ROLL_MS + DICE_HOLD_MS);
 }
 /* --- the opening: who's playing, then the table being laid -------------
    Once per game, before the first roll: everyone's name in their colour,
@@ -2734,6 +2775,7 @@ function diceHTML(){
   const first = G.first, landed = d.landed;
   const won = planetsWinning(), top = Math.max(...won);
   const last = G.round===G.rounds;
+  const order = orderScreen(), seats = order ? turnOrder() : G.players.map((_,i)=>i);
   const planets = G.planets.map(pl=>{
     const sc = planetScore(pl), best = Math.max(...sc);
     const lead = sc.filter(v=>v===best).length===1 && best>0 ? sc.indexOf(best) : null;
@@ -2745,14 +2787,14 @@ function diceHTML(){
       <div class="rs-title">Round <em>${G.round}</em><span> of ${G.rounds}</span></div>
       ${last?'<div class="rs-final">Final round</div>':''}
       ${G.round>1 ? `<div class="rs-planets" aria-hidden="true">${planets}</div>` : ''}
-      <div class="ro-head" aria-hidden="true"><span></span><span>Winning</span><span>Roll</span></div>
-      <div class="ro-rows">${G.players.map((p,i)=>`
-        <div class="ro-row die-seat ${landed ? (i===first?'win':'lose') : ''} ${won[i]===top && top>0 ? 'lead' : ''}" style="--pc:${PCOLORS[i]}">
+      <div class="ro-head" aria-hidden="true"><span></span><span>Winning</span><span>${order?'Turn':'Roll'}</span></div>
+      <div class="ro-rows">${seats.map((i,pos)=>{ const p = G.players[i]; return `
+        <div class="ro-row die-seat ${order ? (pos===0?'win':'') : landed ? (i===first?'win':'lose') : ''} ${won[i]===top && top>0 ? 'lead' : ''}" style="--pc:${PCOLORS[i]}">
           <span class="ro-name"><span class="dot"></span><b>${esc(p.name)}</b></span>
           <span class="ro-won"><b>${won[i]}</b> of ${G.planets.length}</span>
-          <div class="die" ${landed?'':'data-rolling'} style="--spin:${(i%2?-1:1)*(300+90*i)}deg;--delay:${i*60}ms" aria-label="${esc(p.name)} rolled ${landed?roll.rolls[i]:'…'}">${pipsHTML(landed ? roll.rolls[i] : 1 + uiRnd(6))}</div>
-        </div>`).join('')}</div>
-      <div class="dice-result">${landed ? `<span class="dot" style="--pc:${PCOLORS[first]}"></span><b style="color:${PCOLORS[first]}">${esc(G.players[first].name)}</b> goes first${roll.rerolls?` <i>(tie re-rolled)</i>`:''}` : 'Rolling for who goes first…'}</div>
+          ${order ? `<span class="ro-turn" aria-label="${ordinal(pos+1)} to go">${ordinal(pos+1)}</span>` : `<div class="die" ${landed?'':'data-rolling'} style="--spin:${(i%2?-1:1)*(300+90*i)}deg;--delay:${i*60}ms" aria-label="${esc(p.name)} rolled ${landed?roll.rolls[i]:'…'}">${pipsHTML(landed ? roll.rolls[i] : 1 + uiRnd(6))}</div>`}
+        </div>`; }).join('')}</div>
+      <div class="dice-result">${order ? (last ? `<i>The last round</i>` : `<i>Next round, ${esc(G.players[firstIn(G.round+1)].name)} goes first</i>`) : landed ? `<span class="dot" style="--pc:${PCOLORS[first]}"></span><b style="color:${PCOLORS[first]}">${esc(G.players[first].name)}</b> goes first${roll.rerolls?` <i>(tie re-rolled)</i>`:''}` : 'Rolling for who goes first…'}</div>
       <div class="rs-tap">Tap to continue</div>
     </div>
   </div>`;
@@ -4714,17 +4756,18 @@ function withBeams(ctx, uids, go){
    transformed positions.
    The engine calls camCall() where a watcher should look; online that is also
    sent on as an 'aim' event, so each device moves its own camera. */
+const CAM_LOOK_MS = 260;             // a beat on an activated card before its ability goes off
 const CAM_MS = 460, CAM_IDLE_MS = 2600;
 const CAM = { x:0, y:0, s:1, mv:null, spots:null, raf:0, idle:null, off:null };
 const camAway = () => CAM.s!==1 || CAM.x!==0 || CAM.y!==0;
 const camEl = () => document.querySelector('#app .strip .cam');
 /** [planet, seat, slot] of a card on the board, or null. */
 function spotOf(uid){ const o = uid && locate(uid); return o ? [o.planetIdx, o.playerIdx, o.slotIdx] : null; }
-/** Is someone else (or a bot) turning cards over while this device looks on? */
+/** Is this device looking on while cards are turned over: someone else's, a bot's, or anyone's in a replay? */
 function camWatching(){
   if(!G || G.over || G.tutorial || G.phase!=='reveal' || UI.screen!=='game' || UI.gate || UI.dice || UI.roundScreen) return false;
   const p = currentPlayer(), me = viewerIdx();
-  if(!p || (p.idx===me && p.kind!=='bot')) return false;
+  if(!p || (!UI.rp && p.idx===me && p.kind!=='bot')) return false;          // your own turn is yours to look around; a replay follows everyone
   if(G.choice && !G.choice.waiting && chooserOf(G.choice)===me && !isBot(me) && !UI.rp) return false;     // you've something to pick: the board is yours
   return CAM.off!==turnTag();
 }
@@ -5995,7 +6038,8 @@ function viewBoard(){
 
   const simulPlace = G.simul && G.phase==='placement' && !G.over;
   const others = simulPlace ? G.players.filter(q=>!q.locked && q.idx!==meIdx) : [];
-  const waiting = simulPlace
+  const waiting = G.phase==='reveal' && !live && !G.over ? `Round ${G.round} is done.`
+    : simulPlace
     ? (me.locked ? (others.length ? `Locked in \u2014 waiting for ${others.map(q=>esc(q.name)).join(', ')}\u2026` : 'Everyone is in \u2014 revealing\u2026') : null)
     : (live && !mine && !G.over)
     ? `${esc(live.name)} is ${G.phase==='placement' ? 'placing cards' : 'turning cards over'}\u2026`
@@ -6154,9 +6198,9 @@ function planetHTML(pl, pi, meIdx){
   const zone = arranging() ? `data-drop="planet" data-p="${pi}"` : '';
   return `<div class="planet ${hot?'hot':''}" data-planet="${pi}" ${zone}>
     <div class="planet-head">
+      <div class="planet-name" title="${esc(pl.name)}">${esc(pl.name)}</div>
       ${p3HTML('b'+pi, pl)}
       <div class="planet-info">
-        <div class="planet-name">${esc(pl.name)}</div>
         <div class="planet-sub">${holdText(scores, meIdx)}</div>
         <div class="tally">${tally}</div>
       </div>
@@ -7081,7 +7125,7 @@ function rulesBodyHTML(){
 
     <div class="section-head"><h3>A round, step by step</h3></div>
     <ol class="stack tiny" style="padding-left:18px;gap:8px">
-      <li><b>Roll for first.</b> Everyone rolls a die. The highest goes first this round (a tie for the top rolls again), and play runs clockwise from them.</li>
+      <li><b>Turn order.</b> In round 1 everyone rolls a die: the highest goes first (a tie for the top rolls again), and play runs clockwise from them. Each round after that, the lead passes to the next player clockwise.</li>
       <li><b>Income.</b> Draw ${RULES.drawPerRound}, gain ${RULES.energyPerRound} Energy.</li>
       <li><b>Harvest.</b> Every card already sitting in a slot whose condition it satisfies pays that slot's reward. Round one has nothing on the board, so nothing happens.</li>
       <li><b>Placement.</b> In turn order, each player commits cards face down. You may commit anything you could afford right now, into any of your open slots, on any planet. Nothing is spent yet. At a table set to place <b>all at once</b> (online, or one human against bots), everyone places at the same time instead and locks in; nobody sees anyone else\u2019s new cards until the reveal.</li>
@@ -7160,7 +7204,7 @@ function rulesBodyHTML(){
 
     <div class="section-head"><h3>Choices this build made for you</h3><p>where the design doc left room</p></div>
     <div class="stack tiny">
-      <div>Who goes first is rolled again at the start of every round: everyone rolls a die, the highest goes first (a tie for the top re-rolls), and play runs clockwise from them for both placing and revealing.</div>
+      <div>Who goes first is rolled once, at the start of the game: everyone rolls a die, the highest goes first (a tie for the top re-rolls), and play runs clockwise from them for both placing and revealing. After that the lead passes one player clockwise each round.</div>
       <div>Each player reveals their whole board before the next player begins.</div>
       <div>Several effects can wait on the same trigger; they run in the order they're written, after the effect that set them off finishes.</div>
       <div>A passive that needs a choice from a player other than the one taking their turn shows its choice on the shared screen.</div>
@@ -7195,6 +7239,7 @@ async function adminCheck(){
   catch(e){ if(e.status===401){ ADM.token = null; try{ localStorage.removeItem(ADMIN_KEY); }catch(x){} } ADM.ok = false; }
   ADM.checked = true;
   render();
+  if(ADM.ok && SY.dirty) syncPushSoon(0);
 }
 async function adminUnlock(pw){
   if(ADM.busy) return;
@@ -7203,12 +7248,19 @@ async function adminUnlock(pw){
     const r = await adminCall('POST', '/api/admin/login', {password: pw});
     ADM.token = r.token; ADM.ok = true; ADM.checked = true; UI.admGate = false;
     try{ localStorage.setItem(ADMIN_KEY, r.token); }catch(e){}
+    if(SY.err==='signedout') SY.err = '';
     toast('Studio unlocked.');
+    setTimeout(()=>syncPull(true), 0);                     // the newest first; anything unsent goes up after it
   }catch(e){ ADM.err = e.message || 'That didn\u2019t work.'; }
   ADM.busy = false;
   render();
 }
-function adminLock(){
+async function adminLock(){
+  if(SY.rev && ADM.ok){                                    // send what's left before the door shuts
+    clearTimeout(saveTimer); save();
+    for(let i=0; i<50 && (SY.pushing || SY.pulling); i++) await new Promise(ok=>setTimeout(ok, 100));
+    if(SY.dirty) await syncPush();
+  }
   if(ADM.token) adminCall('POST', '/api/admin/logout').catch(()=>{});
   ADM.token = null; ADM.ok = false;
   try{ localStorage.removeItem(ADMIN_KEY); }catch(e){}
@@ -7497,8 +7549,8 @@ function viewStudio(){
              : studioTab==='matches' ? matchesBody()
              : cardStudio(studioTab==='tokens');
   if(ro) return `${topbar('Studio', `<button class="btn sm" data-act="admopen" title="Unlock editing with the admin password">\u{1F512} Admin</button>`)}<div class="page stack studio-ro">
-    <div class="ro-note" role="note">\u{1F441} <b>Read only.</b> Look through every card, planet and deck; only an admin can change them.</div>${bar}${body}</div>`;
-  return `${topbar('Studio', `<button class="btn sm ghost" data-act="admlock" title="Lock the Studio on this browser">\u{1F513} Lock</button>`)}<div class="page stack">${bar}${body}</div>`;
+    <div class="ro-note" role="note">\u{1F441} <b>Read only.</b> Look through every card, planet and deck; only an admin can change them.</div><div data-sync>${syncHTML()}</div>${bar}${body}</div>`;
+  return `${topbar('Studio', `<button class="btn sm ghost" data-act="admlock" title="Lock the Studio on this browser">\u{1F513} Lock</button>`)}<div class="page stack"><div data-sync>${syncHTML()}</div>${bar}${body}</div>`;
 }
 
 function importStudio(){
@@ -8142,7 +8194,7 @@ function spritesBody(){
     </div>`).join('');
 
   return `<div class="stack">
-    <p class="callout">Sprites are kept in this browser's storage, with the rest of your library. To give everyone the same art, download a backup below and put it on the site as <span class="kbd">game/library.json</span>. Square images read best: they are scaled to 256&nbsp;px and re-encoded on upload.</p>
+    <p class="callout">${SY.rev ? 'Sprites are part of the shared library: every device gets them. Very large ones are better as files in the site\u2019s <span class="kbd">art/</span> folder.' : 'Sprites are kept in this browser\u2019s storage, with the rest of your library.'} Square images read best: they are scaled to 256&nbsp;px and re-encoded on upload.</p>
 
     <div class="section-head"><h3>Cards</h3><p>tap Upload to replace the emoji</p></div>
     <div class="list">${rows}</div>
@@ -8164,11 +8216,12 @@ function spritesBody(){
       <button class="btn sm" data-act="dumplib">Show my library JSON</button>
       <button class="btn sm" data-act="copylib">Copy to clipboard</button>
       <label class="btn sm">Restore from a file<input type="file" accept=".json,application/json" data-up="libfile" hidden></label>
-      <button class="btn sm" data-act="shippedlib">Take this site\u2019s card library</button>
+      <button class="btn sm" data-act="shippedlib">Go back to library.json</button>
       <button class="btn sm danger" data-act="resetlib">Reset to the built-in set</button>
     </div>
     <textarea id="libbox" rows="6" placeholder="Your library JSON appears here. Paste one in and press Restore to load it."></textarea>
     <button class="btn sm" data-act="restorelib">Restore from the box above</button>
+    ${syncHistoryHTML()}
   </div>`;
 }
 
@@ -8500,7 +8553,7 @@ document.addEventListener('click', e=>{
     case 'tutmin': TUT.min = !TUT.min; render(); break;
     case 'tutagain': stopTutorGame(); tutBegin(); break;
     case 'tutexit': tutLeave(t.dataset.v==='online' ? 'online' : 'title'); break;
-    case 'go': UI.screen = t.dataset.screen; UI.sheet=null; render(); break;
+    case 'go': UI.screen = t.dataset.screen; UI.sheet=null; render(); if(Date.now()-SY.seen > 3000) syncPull(); break;
     case 'tab': studioTab = t.dataset.v; render(); break;
     case 'sheet': UI.sheet = t.dataset.v; if(UI.sheet==='chat') CH.unread = 0; render(); if(UI.sheet==='chat'){ chatScroll(); const n = document.querySelector('[data-chat="draft"]'); if(n && matchMedia('(hover:hover)').matches) n.focus(); } break;
     case 'closesheet': UI.sheet=null; UI.peek=null; UI.peekStack=[]; render(); break;
@@ -8672,7 +8725,7 @@ document.addEventListener('click', e=>{
     case 'sbround': dispatch({t:'sandbox', seat:sbSeat(), op:'round', v:+t.dataset.v}); break;
     case 'sbgrave': dispatch({t:'sandbox', seat:sbSeat(), op:'grave'}); break;
     case 'sbreset': UI.sheet = null; dispatch({t:'sandbox', seat:sbSeat(), op:'reset'}); break;
-    case 'newgame': if(t.dataset.v!=='local') LIB.settings.sandbox = t.dataset.v==='1'; saveSoon(); UI.screen='setup'; UI.sheet=null; render(); break;
+    case 'newgame': if(t.dataset.v!=='local') LIB.settings.sandbox = t.dataset.v==='1'; saveSoon(); UI.screen='setup'; UI.sheet=null; render(); syncPull(); break;
     case 'targetcard': dispatch({t:'choose', seat:uiSeat(), uid:t.dataset.uid}); break;
     case 'peek': UI.peekLink = UI.sheet==='peek'; inspectCard(t.dataset.uid); break;
     case 'ungate': UI.gate=false; afterStateChange(); break;
@@ -8846,7 +8899,7 @@ document.addEventListener('click', e=>{
       break;
     }
     case 'shippedlib': {
-      if(!t.dataset.sure){ t.dataset.sure='1'; t.textContent='Tap again \u2014 this replaces your cards, decks and sprites'; break; }
+      if(!t.dataset.sure){ t.dataset.sure='1'; t.textContent=SY.rev ? 'Tap again \u2014 this replaces everyone\u2019s cards, decks and sprites' : 'Tap again \u2014 this replaces your cards, decks and sprites'; break; }
       fetchShippedLibrary().then(data=>{
         if(!data){ toast('This copy of the game has no card library of its own.'); return; }
         adoptLibrary(data); fillSettings(); save(); render();
@@ -8855,8 +8908,8 @@ document.addEventListener('click', e=>{
       break;
     }
     case 'resetlib': {
-      if(!t.dataset.sure){ t.dataset.sure='1'; t.textContent='Tap again to wipe everything'; break; }
-      LIB = blankLibrary(); save(); render(); toast('Back to the built-in set.'); break;
+      if(!t.dataset.sure){ t.dataset.sure='1'; t.textContent=SY.rev ? 'Tap again to wipe it for everyone' : 'Tap again to wipe everything'; break; }
+      { const st = LIB.settings; LIB = blankLibrary(); if(SY.rev) LIB.settings = st; fillSettings(); } save(); render(); toast('Back to the built-in set.'); break;
     }
   }
 });
@@ -10013,7 +10066,7 @@ function recordGame(){
    go straight away (offline, or a server without the log yet) waits in this
    browser (MATCHQ_KEY) and goes the next time the page is open and online. */
 const MATCHQ_KEY = KEY + '.matchq', MATCHQ_MAX = 12;
-const GAME_VERSION = '0.9.8';
+const GAME_VERSION = '0.9.9';
 /** A game with a bot in a seat. Those stay in the history but not in the record or the stats. */
 function isVsBots(g){ return !!(g && (g.players||[]).some(p=>p && p.bot)); }
 function matchEntry(){
@@ -10191,7 +10244,7 @@ function startReplay(file){
   UI.screen = 'game'; UI.sheet = null;
   UI.winSeen = null;
   newGame({seed:st.seed, players:st.players, kinds:st.kinds, names:st.names, emojis:st.emojis, deckOf:st.deckOf, sharedDeck:!!st.sharedDeck, sharedDeckId:st.sharedDeckId,
-           planets:st.planets, rounds:st.rounds, mulligan:st.mulligan, forceSimul:!!st.simul, sandbox:!!st.sandbox, online:false});
+           planets:st.planets, rounds:st.rounds, mulligan:st.mulligan, forceSimul:!!st.simul, sandbox:!!st.sandbox, cycle:!!st.cycle, online:false});
   G.gameId = 'replay';
   render();
   rpSchedule(400);
@@ -10246,7 +10299,7 @@ function rpRebuild(){
   const st = UI.rp.file.replay.setup;
   fxReset();
   newGame({seed:st.seed, players:st.players, kinds:st.kinds, names:st.names, emojis:st.emojis, deckOf:st.deckOf, sharedDeck:!!st.sharedDeck, sharedDeckId:st.sharedDeckId,
-           planets:st.planets, rounds:st.rounds, mulligan:st.mulligan, forceSimul:!!st.simul, sandbox:!!st.sandbox, online:false});
+           planets:st.planets, rounds:st.rounds, mulligan:st.mulligan, forceSimul:!!st.simul, sandbox:!!st.sandbox, cycle:!!st.cycle, online:false});
   G.gameId = 'replay';
   UI.introSeen = G.gameId;
 }
@@ -10871,7 +10924,7 @@ async function signIn(username, password, create){
     if(create && local.name) await acctCall('PUT', '/api/account', {name: local.name}).catch(()=>{});
     if(create){
       /* a new profile plays with the site's own cards, planets and decks */
-      const lib = await fetchShippedLibrary();
+      const lib = SY.rev ? null : await fetchShippedLibrary();      // (already true once there's a shared library)
       if(lib && !G){ adoptLibrary(lib); fillSettings(); save(); }
     }
     await syncAccount();
@@ -11635,7 +11688,7 @@ const TUTOR_PAGES = [
     <p>A slot that paid this round is outlined in <b style="color:var(--ui-accent)">green</b>.</p>`},
   {h:'A round: Placement, then Reveal', b:()=>`
     <ol class="tut-steps">
-      <li><b>Placement.</b> Everyone draws 1 and gains 2⚡; slots that meet their condition pay out. A random player goes first; then play goes round the table.</li>
+      <li><b>Placement.</b> Everyone draws 1 and gains 2⚡; slots that meet their condition pay out. In round 1 the dice pick who goes first; after that the lead passes round the table, one player each round.</li>
       <li>On your turn, play cards <b>face down</b> into open slots — as many as you can afford, or none. You must be able to cover their cost, but you <b>don’t pay yet</b>.</li>
       <li><b>Reveal.</b> The first player turns their cards over <b>in any order</b>. Each one is paid for as it flips, and its ability goes off at once. Then the next player reveals.</li>
       <li>After the sixth Reveal, the planets are counted.</li>
@@ -11781,6 +11834,288 @@ document.addEventListener('click', e=>{
 window.addEventListener('online', ()=>{ if(ACCT) syncAccount(); flushMatches(); });
 
 /* ------------------------------------------------------------------
+   11. ONE LIBRARY FOR EVERY DEVICE
+   The cards, tokens, planets and decks live on the server (server/library.js).
+   Every page takes the newest copy when it opens and keeps looking; an
+   admin's Studio edits are published a moment after they're made. Settings
+   (players, timers, animations…) stay with each browser.
+
+     SY.rev    the shared version this browser's library comes from (0 = none yet)
+     SY.base   a short hash of every item in that version: what "changed here" is
+               measured against, and how two admins' edits are put together
+     SY.decks  each deck's cards in that version, so two people's changes to one deck add up
+     SY.dirty  there are edits here that haven't reached the server
+
+   Two admins editing different things both keep their work; if both changed
+   the same card, the one who saves last wins. A game in progress is never
+   touched: the new library waits until it's over. Offline copies (file://)
+   have no server and keep working as before.
+   ------------------------------------------------------------------ */
+const SYNC_KEY = KEY + '.sync', BEFORE_KEY = KEY + '.before-sync';
+const SYNC_LISTS = ['cards','tokens','planets','decks'];
+const SYNC_POLL_MS = 30000, SYNC_PUSH_MS = 1200;
+const SY = { rev:0, base:null, decks:null, dirty:false, none:false, pulling:false, pushing:false, pushT:null, retryT:null, err:'', at:0, seen:0, hist:null, histErr:'' };
+const syncAvailable = () => onlineAvailable();
+const syncContent = lib => { const o = {}; SYNC_LISTS.forEach(k=>{ o[k] = lib[k] || []; }); return o; };
+function syncHashes(lib){
+  const o = {};
+  SYNC_LISTS.forEach(k=>{ o[k] = {}; (lib[k]||[]).forEach(x=>{ const t = JSON.stringify(x); o[k][x.id] = hashStr(t)+t.length.toString(36); }); });
+  return o;
+}
+/** This is what everyone has: changes are measured from here. */
+function syncMark(lib){ SY.base = syncHashes(lib); SY.decks = {}; (lib.decks||[]).forEach(d=>{ SY.decks[d.id] = (d.cards||[]).slice(); }); }
+/* the order of the lists counts too, so compare the ids as they come */
+const sameHashes = (a, b) => JSON.stringify(a)===JSON.stringify(b);
+const canSwapLibrary = () => !RP_LIB_SWAPPED && !(G && !G.over && (UI.screen==='game' || G.online || G.isView));   // a local game left for the menu is finished with
+/** The Studio stores a moment after each keystroke: do it now, so nothing half-saved is swapped away. */
+const syncSettle = () => { if(isAdmin()){ clearTimeout(saveTimer); save(); } };
+
+/** Remember where this browser stands — only if its library really was stored,
+    so a full disk can never make an old copy look like new edits. */
+function syncSave(stored){
+  try{
+    if(stored===false || !SY.rev) localStorage.removeItem(SYNC_KEY);
+    else localStorage.setItem(SYNC_KEY, JSON.stringify({rev:SY.rev, base:SY.base, decks:SY.decks, dirty:SY.dirty, at:SY.at}));
+  }catch(e){ try{ localStorage.removeItem(SYNC_KEY); }catch(x){} }
+}
+/** Called by save(): did an admin just change something everyone shares? */
+function syncTouched(stored){
+  if(!SY.rev){ return; }                                    // nothing published yet: the Studio offers to
+  if(isAdmin()){
+    const changed = !sameHashes(syncHashes(LIB), SY.base);
+    if(changed!==SY.dirty){ SY.dirty = changed; syncPaint(); }
+    if(changed) syncPushSoon();
+  }
+  syncSave(stored);
+}
+/** Put a copy from the server in place of this browser's. */
+function syncAdopt(lib, rev, at){
+  const settings = LIB.settings;
+  adoptLibrary(Object.assign(syncContent(lib), {settings}));
+  fillSettings();
+  LIB.settings.planets = clamp(LIB.settings.planets|0, 1, LIB.planets.length);
+  SY.rev = rev; SY.at = at||0; syncMark(LIB); SY.dirty = false; SY.none = false; SY.err = '';
+  syncAfterSwap();
+  save();
+}
+/** Whatever was pointing at the old library: a lobby's deck choices, a half-read import. */
+function syncAfterSwap(){
+  if(typeof ON!=='undefined' && isHost() && ON.lobby && !(G && G.online && !G.over)){
+    const ok = id => LIB.decks.some(d=>d.id===id), L = ON.lobby;
+    L.seats.forEach(s=>{ if(!ok(s.deck)) s.deck = LIB.decks[0].id; });
+    if(!ok(L.sharedDeckId)) L.sharedDeckId = LIB.decks[0].id;
+    L.planets = clamp(L.planets, 1, LIB.planets.length);
+    hostSync();
+  }
+  if(UI.importRows && UI.importText) UI.importRows = readImportTable(UI.importText);
+}
+/** Edits made here and edits made elsewhere, item by item, against the version
+    both started from. */
+function syncMerge(mine, theirs, base, decks){
+  mine = clone(syncContent(mine)); theirs = clone(syncContent(theirs));
+  theirs.cards.concat(theirs.tokens).forEach(c=>(c.fx||[]).forEach(migrateFx));
+  let H = syncHashes(mine);
+  const T = syncHashes(theirs);
+  base = base || {};
+  /* both devices made something new and gave it the same id: mine takes another */
+  const used = new Set(SYNC_LISTS.flatMap(k=>Object.keys(H[k]).concat(Object.keys(T[k])))), renames = [];
+  SYNC_LISTS.forEach(k=>mine[k].forEach(x=>{
+    if(T[k][x.id] && !(base[k]||{})[x.id] && T[k][x.id]!==H[k][x.id]){
+      let n = 1, id; const stem = x.id.replace(/-\d+$/, ''); do{ id = stem+'-'+n++; }while(used.has(id));
+      used.add(id); renames.push([x.id, id]);
+    }
+  }));
+  if(renames.length){
+    let t = JSON.stringify(mine);
+    renames.forEach(([a,b])=>{ t = t.split('"'+a+'"').join('"'+b+'"'); });
+    mine = JSON.parse(t); H = syncHashes(mine);
+  }
+  const out = {};
+  SYNC_LISTS.forEach(k=>{
+    const B = base[k]||{}, own = new Map(mine[k].map(x=>[x.id, x])), list = [];
+    theirs[k].forEach(x=>{
+      const m = own.get(x.id);
+      if(m) list.push(H[k][x.id]!==B[x.id] ? m : x);          // changed here: mine; otherwise theirs, changed or not
+      else if(!B[x.id] || B[x.id]!==T[k][x.id]) list.push(x); // new or changed there; if neither, I deleted it
+    });
+    mine[k].forEach(x=>{ if(!T[k][x.id] && H[k][x.id]!==B[x.id]) list.push(x); });   // new or changed here
+    out[k] = list.length ? list : theirs[k];
+  });
+  /* one deck changed on both sides: the cards I put in and took out, applied to theirs */
+  out.decks = out.decks.map(d=>{
+    const t = theirs.decks.find(x=>x.id===d.id), was = decks && decks[d.id];
+    if(!t || !was || H.decks[d.id]===undefined || H.decks[d.id]===base.decks[d.id] || T.decks[d.id]===base.decks[d.id]) return d;
+    const left = was.slice(), added = [], cardsNow = t.cards.slice();
+    mine.decks.find(x=>x.id===d.id).cards.forEach(id=>{ const i = left.indexOf(id); if(i>=0) left.splice(i, 1); else added.push(id); });
+    left.forEach(id=>{ const i = cardsNow.lastIndexOf(id); if(i>=0) cardsNow.splice(i, 1); });
+    return Object.assign({}, d, {cards: cardsNow.concat(added)});
+  });
+  const cards = new Set(out.cards.concat(out.tokens).map(c=>c.id));
+  out.decks.forEach(d=>{ d.cards = (d.cards||[]).filter(id=>cards.has(id)); });
+  return out;
+}
+
+/** Ask the server for the newest library and take it, when there's no game to disturb. */
+async function syncPull(force){
+  if(!syncAvailable() || SY.pulling || SY.pushing || !canSwapLibrary()) return;
+  /* not while a field in the Studio is being typed in */
+  const ae = document.activeElement;
+  if(!force && UI.screen==='studio' && isAdmin() && ae && ae.closest && ae.closest('#app') && /^(INPUT|TEXTAREA)$/.test(ae.tagName)) return;
+  syncSettle();
+  SY.pulling = true; SY.seen = Date.now();
+  try{
+    const r = await fetch(location.origin+'/api/library?rev='+SY.rev, {cache:'no-store'});
+    if(r.status===404){ SY.none = true; SY.missing = true; SY.pulling = false; syncPaint(); return; }   // the new server files aren't up yet
+    if(!r.ok) throw new Error('The server said no.');
+    const d = await r.json();
+    SY.missing = false;
+    if(d.rev===0) SY.none = true;
+    else if(d.lib && canSwapLibrary()){
+      SY.none = false;
+      syncSettle();
+      if(SY.rev && SY.dirty){
+        /* edits here that never got out: put them on top of the newest */
+        const merged = syncMerge(LIB, d.lib, SY.base, SY.decks);
+        const theirs = clone(d.lib); theirs.cards.concat(theirs.tokens||[]).forEach(c=>(c.fx||[]).forEach(migrateFx));
+        syncAdopt(merged, d.rev, d.at);
+        syncMark(theirs); SY.dirty = !sameHashes(syncHashes(LIB), SY.base); syncSave(save.ok);
+      }else{
+        const first = !SY.rev && hadSaved;
+        if(first) syncKeepOld(d.lib);
+        syncAdopt(d.lib, d.rev, d.at);
+      }
+      render();
+    }
+    SY.err = '';
+  }catch(e){ if(SY.dirty) SY.err = 'offline'; }
+  SY.pulling = false;
+  if(SY.dirty && isAdmin()) syncPush(); else syncPaint();
+}
+/** The first time a browser joins the shared library, its own cards are set
+    aside if they were different, so nothing made here is lost. */
+function syncKeepOld(lib){
+  const theirs = clone(syncContent(lib)); theirs.cards.concat(theirs.tokens).forEach(c=>(c.fx||[]).forEach(migrateFx));
+  if(sameHashes(syncHashes(LIB), syncHashes(theirs))) return;
+  try{ localStorage.setItem(BEFORE_KEY, JSON.stringify(Object.assign({savedAt:Date.now()}, syncContent(LIB)))); }catch(e){}
+}
+const syncOld = () => { try{ return JSON.parse(localStorage.getItem(BEFORE_KEY)||'null'); }catch(e){ return null; } };
+
+function syncPushSoon(ms){ clearTimeout(SY.pushT); SY.pushT = setTimeout(syncPush, ms==null ? SYNC_PUSH_MS : ms); }
+/** Send this browser's library to everyone. `first` starts the shared library. */
+async function syncPush(first){
+  first = first===true;
+  if(!syncAvailable() || !isAdmin() || RP_LIB_SWAPPED || (!first && (!SY.rev || !SY.dirty))) return;
+  if(SY.pushing || SY.pulling){ syncPushSoon(400); return; }
+  clearTimeout(SY.pushT); SY.pushing = true; SY.err = ''; syncPaint();
+  const sent = clone(syncContent(LIB));
+  let again = false;
+  try{
+    const r = await fetch(location.origin+'/api/admin/library', {method:'PUT', headers:{'Content-Type':'application/json', Authorization:'Bearer '+ADM.token},
+      body: JSON.stringify({base:SY.rev, lib:sent})});
+    const d = await r.json().catch(()=>({}));
+    if(r.ok){
+      SY.rev = d.rev; SY.at = d.at; syncMark(sent); SY.none = false;
+      SY.dirty = !sameHashes(syncHashes(LIB), SY.base); again = SY.dirty; SY.hist = null;
+      syncSave(save.ok);
+    }else if(r.status===409 && d.lib){
+      if(first && !SY.rev){ SY.err = 'Another device started the shared library first. This one has switched to it.'; syncKeepOld(d.lib); syncAdopt(d.lib, d.rev, d.at); render(); }
+      else if(canSwapLibrary()){
+        const merged = syncMerge(LIB, d.lib, SY.base, SY.decks);
+        syncAdopt(merged, d.rev, d.at);
+        const theirs = clone(d.lib); theirs.cards.concat(theirs.tokens||[]).forEach(c=>(c.fx||[]).forEach(migrateFx));
+        syncMark(theirs); SY.dirty = again = !sameHashes(syncHashes(LIB), SY.base); syncSave(save.ok);
+        toast('Combined with changes from another device.'); render();
+      }else { clearTimeout(SY.retryT); SY.retryT = setTimeout(syncPush, 5000); }
+    }else if(r.status===401){ ADM.ok = false; ADM.token = null; try{ localStorage.removeItem(ADMIN_KEY); }catch(e){} SY.err = 'signedout'; render(); }
+    else SY.err = r.status===404 ? 'The server doesn\u2019t have library.js yet, so changes stay on this device.' : (d.error || 'The server said no.');
+  }catch(e){ SY.err = 'offline'; clearTimeout(SY.retryT); SY.retryT = setTimeout(syncPush, 10000); }
+  SY.pushing = false;
+  if(again) syncPushSoon(200);
+  syncPaint();
+}
+
+/* --- in the Studio ---------------------------------------------------------- */
+const libCount = l => `${l.cards.length} cards, ${l.planets.length} planets, ${l.decks.length} deck${l.decks.length===1?'':'s'}`;
+/** One line that always says whether what you see is what everyone has. */
+function syncHTML(){
+  if(!syncAvailable()) return '';
+  const line = (cls, ico, html) => `<div class="sync-note ${cls}" role="status"><span class="sync-ico" aria-hidden="true">${ico}</span><span>${html}</span></div>`;
+  if(SY.dirty && !isAdmin()) return line('warn', '!', `<b>Changes made here aren\u2019t published.</b> Unlock the Studio to send them to every device.`);
+  if(!isAdmin()) return '';
+  if(SY.missing) return line('warn', '!', '<b>Only on this device.</b> The site needs the new server files (server/library.js and server/worker.js) before the Studio can sync.');
+  if(!SY.rev){
+    if(!SY.none) return line('', '\u2026', 'Checking the shared library\u2026');
+    return `<div class="sync-first card-panel stack"><b>Share this library with every device</b>
+      <p class="tiny" style="margin:0">Nothing is shared yet. Publishing makes this browser\u2019s library (${libCount(LIB)}) the one every player gets. After that, your edits reach everyone by themselves.</p>
+      <p class="tiny muted" style="margin:0">Do this on the device that has your latest cards.</p>
+      ${SY.err ? `<div class="acct-err">${esc(SY.err==='offline' ? 'Couldn\u2019t reach the server.' : SY.err)}</div>` : ''}
+      <button class="btn primary" data-act="syncfirst" ${SY.pushing?'disabled':''} style="align-self:flex-start">${SY.pushing?'Publishing\u2026':'Publish to every device'}</button></div>`;
+  }
+  if(SY.err==='offline') return line('warn', '!', '<b>Offline.</b> Your changes are saved here and will be published when the connection is back.');
+  if(SY.err) return line('warn', '!', `<b>Not published.</b> ${esc(SY.err)}`);
+  if(SY.pushing || SY.dirty) return line('', '\u2026', 'Publishing to every device\u2026');
+  return line('ok', '\u2713', `<b>Published.</b> Every device has this library.`);
+}
+function syncPaint(){
+  const el = document.querySelector('#app [data-sync]');
+  if(el){ const h = syncHTML(); if(el.dataset.was!==h){ el.dataset.was = h; el.innerHTML = h; } }
+}
+/** Earlier versions, in Art & data. */
+function syncHistoryHTML(){
+  if(!syncAvailable() || !SY.rev) return '';
+  if(!SY.hist && !SY.histLoading) syncHistoryLoad();
+  const old = syncOld();
+  const rows = (SY.hist||[]).map(v=>`<div class="list-item"><span class="nm">${whenText2(v.at)}<small>${v.cards} cards, ${v.planets} planets, ${v.decks} decks</small></span>
+      <button class="btn sm" data-act="synchist" data-rev="${v.rev}">Bring back</button></div>`).join('');
+  return `<div class="section-head"><h3>Earlier versions</h3><p>of the shared library</p></div>
+    ${rows ? `<div class="list">${rows}</div>` : `<div class="empty-note">${SY.histErr ? esc(SY.histErr) : SY.hist ? 'None yet. One is kept each time you start changing things.' : 'Loading\u2026'}</div>`}
+    ${old ? `<div class="card-panel stack" style="gap:8px"><b>This browser\u2019s cards from before syncing</b>
+      <p class="tiny muted" style="margin:0">${libCount(old)}, set aside ${whenText2(old.savedAt)} when it switched to the shared library.</p>
+      <div class="row"><button class="btn sm" data-act="syncoldget">Download them</button><button class="btn sm ghost" data-act="syncolddrop">Forget them</button></div></div>` : ''}`;
+}
+async function syncHistoryLoad(){
+  SY.histLoading = true; SY.histErr = '';
+  try{ SY.hist = (await adminCall('GET', '/api/admin/library/history')).versions; }catch(e){ SY.hist = []; SY.histErr = e.message; }
+  SY.histLoading = false;
+  if(UI.screen==='studio' && studioTab==='art') render();
+}
+async function syncBringBack(rev){
+  try{
+    const d = await adminCall('GET', '/api/admin/library/history/'+rev);
+    adoptLibrary(Object.assign(syncContent(d.lib), {settings:LIB.settings})); fillSettings(); save(); render();
+    toast('Brought back. Every device gets it now.');
+  }catch(e){ toast(e.message || 'That didn\u2019t work.'); }
+}
+document.addEventListener('click', e=>{
+  const t = e.target.closest && e.target.closest('[data-act]'); if(!t || !isAdmin()) return;
+  const sure = msg => { if(t.dataset.sure) return true; t.dataset.sure = '1'; t.textContent = msg; return false; };
+  switch(t.dataset.act){
+    case 'syncfirst': syncPush(true); break;
+    case 'synchist': if(sure('Tap again: for everyone')) syncBringBack(+t.dataset.rev); break;
+    case 'syncoldget': { const o = syncOld(); if(o) saveFile('territory-library-before-sync.json', JSON.stringify(o, null, 1)); break; }
+    case 'syncolddrop': if(sure('Tap again to forget')){ try{ localStorage.removeItem(BEFORE_KEY); }catch(x){} render(); } break;
+  }
+});
+/** At the start: pick up where this browser was. */
+function syncBoot(){
+  if(!syncAvailable()) return;
+  try{
+    const s = hadSaved && JSON.parse(localStorage.getItem(SYNC_KEY)||'null');
+    if(s && s.rev && s.base){
+      /* what's stored has to be what the record says, or it starts again from the server */
+      if(s.dirty || sameHashes(syncHashes(LIB), s.base)) Object.assign(SY, {rev:s.rev, base:s.base, decks:s.decks||{}, dirty:!!s.dirty, at:s.at||0});
+    }
+  }catch(e){}
+  setInterval(()=>{ if(document.visibilityState!=='hidden') syncPull(); }, SYNC_POLL_MS);
+  document.addEventListener('visibilitychange', ()=>{
+    if(document.visibilityState==='hidden'){ if(SY.dirty) syncPush(); }
+    else if(Date.now()-SY.seen > 3000) syncPull();
+  });
+  window.addEventListener('online', ()=>{ SY.dirty && isAdmin() ? syncPush() : syncPull(); });
+  return syncPull(true);
+}
+
+/* ------------------------------------------------------------------
    BOOT
    ------------------------------------------------------------------ */
 
@@ -11790,11 +12125,15 @@ try{ const th = localStorage.getItem(KEY+'.theme'); if(th) document.documentElem
 fillSettings();
 if(!PROFILE.name && LIB.settings.onlineName){ setProfileName(LIB.settings.onlineName); }
 render();
-/* first visit to a copy on the web: start from the library it ships with */
-if(!hadSaved) fetchShippedLibrary().then(data=>{
-  if(!data || G) return;                       // nothing shipped, or a game already started
+/* the library every device shares; before one is published, a first visit starts from the one the site ships with */
+save.live = true;
+(async ()=>{
+  await syncBoot();                            // the shared library, if there is one
+  if(hadSaved || SY.rev || G) return;
+  const data = await fetchShippedLibrary();
+  if(!data || G || SY.rev) return;             // nothing shipped, or a game already started
   adoptLibrary(data); fillSettings(); save(); render();
-});
+})();
 downloadsCap();   // ask early, so the first Download doesn't wait on it
 onlineBoot();
 adminCheck();

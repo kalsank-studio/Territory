@@ -13,7 +13,8 @@
           ?name=…   what to call this player
 
    Player accounts (name, record, match history) are in accounts.js:
-   /api/account/… — see there.
+   /api/account/… — see there. The card library every device shares is in
+   library.js: /api/library.
 
    On the socket, a client sends JSON:
      {data, to?}   relay `data`; `to` is a seat number, 'host' or 'all'.
@@ -31,8 +32,9 @@
    =================================================================== */
 
 import { DurableObject } from 'cloudflare:workers';
-import { Account, accountRoute } from './accounts.js';
-export { Account };
+import { Account as AccountBase, accountRoute } from './accounts.js';
+import { withLibrary, libraryRoute } from './library.js';
+export const Account = withLibrary(AccountBase);
 
 const CODE_CHARS = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';   // no 0/O, 1/I/L
 const CODE_LENGTH = 5;
@@ -96,6 +98,8 @@ export default {
       return info ? json(info) : json({ error: 'No room with that code.' }, 404);
     }
 
+    const lib = await libraryRoute(request, env, url, json);
+    if(lib) return lib;
     const acct = await accountRoute(request, env, url, json);
     if(acct) return acct;
 
