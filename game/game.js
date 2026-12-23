@@ -184,6 +184,7 @@ const WHEN = {
   youDraw:   {label:'When you draw on your turn',        text:'Whenever you draw a card on your turn'},
   roundStart:{label:'At the start of each round',        text:'At the start of each round'},
   roundEnd:  {label:'At the end of each round',          text:'At the end of each round'},
+  inHand:    {label:'In hand at the end of the round',   text:'At the end of each round, if this card is in your hand'},
   nextRound: {label:'At the start of the next round',    text:'At the start of the next round'},
   gameEnd:   {label:'At the end of the game',            text:'At the end of the game'},
   activate:  {label:'Activated (tap)', text:'Activate'}
@@ -858,6 +859,8 @@ const WHEN_WORDS = [
   ['graveOut',  /^when(?:ever)? (?:a|any) card leaves the graveyard\s*[:,\u2013\u2014-]\s*/i],
   ['youDraw',   /^when(?:ever)? you draw (?:a card)?(?:\s*(?:on|during) your turn)?\s*[:,\u2013\u2014-]\s*/i],
   ['roundStart',/^at the (?:start|beginning) of (?:each|every) round\s*[:,\u2013\u2014-]?\s*/i],
+  ['inHand',    /^at the end of (?:each|every|the) round\s*,?\s*(?:if|while) this card is (?:still )?in (?:your |a |the )?hand\s*[:,\u2013\u2014-]?\s*/i],
+  ['inHand',    /^(?:if|while|when) this card is (?:still )?in (?:your |a |the )?hand at the end of (?:each|every|the|a) round\s*[:,\u2013\u2014-]?\s*/i],
   ['roundEnd',  /^at the end of (?:each|every) round\s*[:,\u2013\u2014-]?\s*/i],
   ['nextRound', /^at the (?:start|beginning) of (?:the )?next round\s*[:,\u2013\u2014-]?\s*/i],
   ['gameEnd',   /^at the end of the game\s*[:,\u2013\u2014-]?\s*/i],
@@ -918,7 +921,7 @@ function parseAbility(raw){
        on from the first verb. Conditions ("… if X is at least N") are fine. */
     const scrub = sent.replace(new RegExp('\\bif (.+?) is ('+OP_TEXT+') ', 'gi'), ' ');
     if(TIMING_WORDS.test(scrub.replace(/\bchoose \w+( if .+?)?:/gi,''))){
-      issues.push(`"${sent}" has timing this build can't read. Triggers it reads: "When this card is drawn / discarded / destroyed:", "Whenever a card goes to / leaves the graveyard:", "At the start / end of each round:", "At the start of the next round:", "At the end of the game:" and "Activate (2 Energy, twice):"; conditions read "… if <value> is at least N". The rest was read as ${when==='reveal'?'an on-reveal':WHEN[when].label.toLowerCase()}.`);
+      issues.push(`"${sent}" has timing this build can't read. Triggers it reads: "When this card is drawn / discarded / destroyed:", "Whenever a card goes to / leaves the graveyard:", "At the start / end of each round:", "At the end of each round, if this card is in your hand:", "At the start of the next round:", "At the end of the game:" and "Activate (2 Energy, twice):"; conditions read "… if <value> is at least N". The rest was read as ${when==='reveal'?'an on-reveal':WHEN[when].label.toLowerCase()}.`);
       const vstart = sent.search(VERB_START);
       if(vstart > 0) sent = sent.slice(vstart);
     }
@@ -2320,7 +2323,19 @@ function resolveFlip(uid){
      so a buff lands on the card as it arrives. */
   G.plays.push({playerIdx:p.idx, uid:card.uid, planetIdx, round:G.round});
   const waiting = takePendingFor(p.idx, planetIdx, card.uid);
-  runAbility(card, {owner:p.idx, planetIdx, slotIdx, uid:card.uid}, waiting);
+  const run = ()=>runAbility(card, {owner:p.idx, planetIdx, slotIdx, uid:card.uid}, waiting);
+  /* Whoever is watching gets time to read the card before its ability goes
+     off and takes the camera elsewhere. Nothing to go off: no wait. */
+  if(!camHeld() || !((waiting && waiting.length) || (card.fx||[]).some(f=>whenOf(f)==='reveal'))){ run(); return; }
+  G.flipping = uid; UI.animLock = true;                     // nothing else moves meanwhile
+  camCall([[planetIdx, p.idx, slotIdx]], true);
+  render();
+  const game = G, epoch = G.epoch;
+  setTimeout(()=>{
+    if(G!==game || G.epoch!==epoch) return;
+    G.flipping = null; UI.animLock = false;
+    run();
+  }, CAM_READ_MS);
 }
 
 /** Called once an ability (and any pending choices) has fully resolved. */
@@ -2462,8 +2477,17 @@ function endOfRound(){
   G.fxAfter = 'roundover';
   G.fxLastSuccess = true; G.fxGateNext = false; G.trigCount = 0;
   fireTimed([['roundEnd']]);
+  fireHands();
   processQueue();
 }
+/** "…if this card is in your hand": after the cards on planets, each player's
+    hand in turn order, left to right. A card that has left the hand by the time
+    its turn comes (an earlier one discarded it, say) does nothing. */
+function fireHands(){
+  (G.order && G.order.length ? G.order : G.players.map(p=>p.idx)).forEach(i=>G.players[i].hand.slice().forEach(c=>
+    fireTrigger(c, 'inHand', {owner:i, planetIdx:null, slotIdx:null, uid:c.uid, inHand:true})));
+}
+const stillInHand = ctx => G.players[ctx.owner].hand.some(c=>c.uid===ctx.uid);
 /** Face-up cards with an "at the end of the game" ability, oldest first. */
 function gameEndCards(){
   const out = [];
@@ -3372,7 +3396,7 @@ function selfOf(ctx){
   return c ? {card:c, zone:'board', playerIdx:ctx.owner, planetIdx:ctx.planetIdx, slotIdx:ctx.slotIdx} : null;
 }
 
-const nameOf = o => o.card.faceUp ? o.card.name : 'a face-down card';
+const nameOf = o => o.card.faceUp || o.zone==='hand' ? o.card.name : 'a face-down card';
 const isBot = idx => G.players[idx] && G.players[idx].kind==='bot';
 const othersOf = idx => G.players.map(p=>p.idx).filter(i=>i!==idx);
 function fail(){ G.fxLastSuccess = false; return 'ok'; }
@@ -3439,7 +3463,12 @@ function resolveTargets(t, ctx, f){
   const selfUid = self ? self.card.uid : null;
   const enemies = () => cardsOnPlanet(here,(c,pi)=>pi!==me).filter(keep);
   switch(t){
-    case 'self': return (self && self.card.faceUp) ? [self].filter(keep) : [];
+    case 'self': {
+      if(self) return self.card.faceUp ? [self].filter(keep) : [];
+      /* an "in hand" ability can change its own card's Power where it is; it can't be moved or destroyed from there */
+      const held = ctx.inHand && ['givePower','burn','steal'].includes(f && f.v) ? selfAnywhere(ctx) : null;
+      return held && held.zone==='hand' ? [held].filter(keep) : [];
+    }
     case 'alliesHere': return cardsOnPlanet(here,(c,pi)=>pi===me && c.uid!==selfUid).filter(keep);
     case 'yoursHere':  return cardsOnPlanet(here,(c,pi)=>pi===me).filter(keep);
     case 'enemiesHere':return enemies();
@@ -3593,6 +3622,10 @@ function processQueue(){
     const item = G.fxQueue.shift();
     if(item.restore){ G.fxGateNext = item.restore.gate; G.fxLastSuccess = item.restore.last; continue; }
     const {f, ctx} = item;
+    if(item.needsHand && !stillInHand(ctx)){
+      while(G.fxQueue.length && G.fxQueue[0].ctx && G.fxQueue[0].ctx.inHand && G.fxQueue[0].ctx.uid===ctx.uid) G.fxQueue.shift();        // the whole ability goes with it
+      continue;
+    }
     if(item.reset) G.fxGateNext = false;
     const gateBefore = G.fxGateNext;
     if(G.fxGateNext && !G.fxLastSuccess){
@@ -3671,6 +3704,7 @@ function fireTrigger(card, when, ctx){
   }
   const items = fx.map(f=>({f:migrateFx(f), ctx}));
   items[0].reset = true;
+  if(when==='inHand') items[0].needsHand = true;
   say(`${card.name}: ${WHEN[when].label.toLowerCase()}.`, ctx.owner);
   /* the card whose passive just woke lights up, wherever it is drawn */
   emit('glow', {uid:card.uid, seat:ctx.owner});
@@ -4077,7 +4111,7 @@ function resolvePickPlanet(pi){
     it, so Power is never stolen into thin air. */
 function recipientAvailable(f, ctx){
   const to = f.to;
-  if(!to || to==='self'){ const me = selfOf(ctx); return !!(me && me.card.faceUp); }
+  if(!to || to==='self'){ const me = selfOf(ctx); return me ? me.card.faceUp : !!(ctx.inHand && stillInHand(ctx)); }
   if(to.rule==='next') return true;
   const players = to.player==='self' ? [ctx.owner] : othersOf(ctx.owner);
   return players.some(i => to.rule==='last' ? !!lastPlayed(i, ctx, to.here)
@@ -4749,16 +4783,17 @@ function withBeams(ctx, uids, go){
 /* --- the reveal camera -------------------------------------------------------
    While someone else is revealing, the board zooms in on their face-down card
    before it turns, then moves to whatever that card affects; anything that
-   touches more than one other card pulls back to show every planet. It's a
+   touches more than one other card pulls back just far enough to show them all. It's a
    transform on .cam, inside the scrolling strip, driven frame by frame, so a
    redraw half-way through a move carries on from where it was. Everything
    that measures cards on screen (beams, crumbling, sliding) sees the real,
    transformed positions.
    The engine calls camCall() where a watcher should look; online that is also
    sent on as an 'aim' event, so each device moves its own camera. */
+const CAM_READ_MS = 1500;            // how long the camera stays on a revealed card before its ability goes off
 const CAM_LOOK_MS = 260;             // a beat on an activated card before its ability goes off
-const CAM_MS = 460, CAM_IDLE_MS = 2600;
-const CAM = { x:0, y:0, s:1, mv:null, spots:null, raf:0, idle:null, off:null };
+const CAM_MS = 460;
+const CAM = { x:0, y:0, s:1, mv:null, spots:null, raf:0, off:null };
 const camAway = () => CAM.s!==1 || CAM.x!==0 || CAM.y!==0;
 const camEl = () => document.querySelector('#app .strip .cam');
 /** [planet, seat, slot] of a card on the board, or null. */
@@ -4778,15 +4813,18 @@ function camCall(spots, hold){
   emit('aim', {at:spots});
   const t = camAim(spots);
   if(t) return t;
-  return hold && G.online && animOn() && G.players.some(p=>p.kind==='human' && p.idx!==(currentPlayer()||{}).idx) ? CAM_MS : 0;
+  return hold && camElsewhere() ? CAM_MS : 0;
 }
-/** Look at one slot, or at every planet when there's more than one. */
+/** Online: is somebody on another device watching this turn? */
+const camElsewhere = () => !!(G.online && animOn() && G.players.some(p=>p.kind==='human' && p.idx!==(currentPlayer()||{}).idx));
+/** Is anyone's camera on the card being revealed, here or on another device? */
+const camHeld = () => (prefOn('follow') && animOn() && camWatching()) || camElsewhere();
+/** Look at one slot, or at several at once. The camera stays there, between cards and
+    from one player to the next, until it's called elsewhere or there's nothing left to watch. */
 function camAim(spots, ms){
   if(!spots || !spots.length || !prefOn('follow') || !animOn() || !camWatching()) return 0;
   const to = camGoal(spots);
   if(!to) return 0;
-  clearTimeout(CAM.idle);
-  CAM.idle = setTimeout(camHome, CAM_IDLE_MS);                        // nothing for a while (they're thinking): back to the whole board
   const at = CAM.mv ? CAM.mv.to : CAM;
   CAM.spots = spots;
   if(Math.hypot(at.x-to.x, at.y-to.y) < 5 && Math.abs(at.s-to.s) < .03)                 // already looking there, or on the way
@@ -4803,19 +4841,15 @@ function camGoal(spots){
   if(!view) return null;
   const o = cam.getBoundingClientRect(), bx = o.left - CAM.x, by = o.top - CAM.y;      // where .cam sits untransformed
   const world = r => ({l:(r.left-o.left)/CAM.s, t:(r.top-o.top)/CAM.s, w:r.width/CAM.s, h:r.height/CAM.s});
-  let box, s;
-  const el = spots.length===1 ? document.querySelector(`#app [data-sp="${spots[0].join(':')}"]`) : null;
-  if(el){
-    box = world(el.getBoundingClientRect());
-    const pw = world(el.closest('.planet').getBoundingClientRect()).w;
-    s = clamp(Math.min(view.w/(pw*1.1), view.h/(box.h*2.5)), 1.2, 1.9);
-  }else{
-    const rs = [...cam.querySelectorAll('.planet')].map(e=>world(e.getBoundingClientRect()));
-    if(!rs.length) return null;
-    const l = Math.min(...rs.map(r=>r.l)), t = Math.min(...rs.map(r=>r.t));
-    box = {l, t, w:Math.max(...rs.map(r=>r.l+r.w))-l, h:Math.max(...rs.map(r=>r.t+r.h))-t};
-    s = clamp(Math.min((view.w-16)/box.w, (view.h-12)/box.h), .15, 1);
-  }
+  const els = spots.map(q=>document.querySelector(`#app [data-sp="${q.join(':')}"]`)).filter(Boolean);
+  if(!els.length) return null;
+  const rs = els.map(e=>world(e.getBoundingClientRect()));
+  const l = Math.min(...rs.map(r=>r.l)), t = Math.min(...rs.map(r=>r.t));
+  const box = {l, t, w:Math.max(...rs.map(r=>r.l+r.w))-l, h:Math.max(...rs.map(r=>r.t+r.h))-t};
+  /* close enough to read one card with its planet round it; for several, back only as far as they need to fit */
+  const pw = world(els[0].closest('.planet').getBoundingClientRect()).w;
+  const near = clamp(Math.min(view.w/(pw*1.45), view.h/(rs[0].h*3.4)), 1.05, 1.35);
+  const s = els.length===1 ? near : clamp(Math.min(near, (view.w-28)/box.w, (view.h-24)/box.h), .15, near);
   return {s, x: view.x - bx - (box.l+box.w/2)*s, y: view.y - by - (box.t+box.h/2)*s};
 }
 /** The part of the screen the planets show in: under the bars, above the hand. */
@@ -4855,7 +4889,6 @@ function camApply(){
   const strip = el.closest('.strip'); if(strip) strip.classList.toggle('is-cam', on);
 }
 function camHome(){
-  clearTimeout(CAM.idle); CAM.idle = null;
   if(CAM.mv && CAM.mv.home) return;
   if(!camAway() && !CAM.mv) return;
   CAM.spots = null;
@@ -4863,7 +4896,7 @@ function camHome(){
   CAM.mv.home = true;
 }
 function camReset(){
-  clearTimeout(CAM.idle); CAM.idle = null; CAM.mv = null; CAM.spots = null; CAM.x = CAM.y = 0; CAM.s = 1; CAM.off = null;
+  CAM.mv = null; CAM.spots = null; CAM.x = CAM.y = 0; CAM.s = 1; CAM.off = null;
   if(CAM.raf){ cancelAnimationFrame(CAM.raf); CAM.raf = 0; }
   if(typeof document!=='undefined') camApply();
 }
@@ -5186,7 +5219,7 @@ const slidingAttr = uid => UI.fx.slides && UI.fx.slides[uid] ? ' fx-hidden' : ''
 /* ------------------------------------------------------------------
    6c. PLANET MODELS
    Every planet is a real 3D body you can spin and move: a lit sphere with
-   relief, seas, clouds, an atmosphere, rings with shadows, and moons, drawn by
+   relief, seas, clouds, cities, an atmosphere, rings with shadows, and moons, drawn by
    a small WebGL shader. One hidden WebGL canvas draws them all, one after the
    other, and each is copied onto its own plain canvas on the board, so any
    number of planets costs one graphics context.
@@ -5212,9 +5245,9 @@ const P3_KINDS = {
 };
 const P3_ORDER = Object.keys(P3_KINDS);
 /* name: [low, high, fallback] — every number a model holds, so one from a file or another device is always safe to draw */
-const P3_NUM = { seed:[0,9999,1], scale:[.4,2.6,1], warp:[0,1,.5], level:[0,1,.5], bump:[0,1,.5], caps:[0,1,0], clouds:[0,1,0], glow:[0,1,0], atmo:[0,1,.6],
+const P3_NUM = { seed:[0,9999,1], scale:[.4,2.6,1], warp:[0,1,.5], level:[0,1,.5], bump:[0,1,.5], caps:[0,1,0], clouds:[0,1,0], glow:[0,1,0], atmo:[0,1,.6], city:[0,1,0],
   ring:[0,1,0], ringIn:[1.15,1.7,1.35], ringW:[.1,.8,.5], moons:[0,3,0], tilt:[-80,80,18], spin:[-1,1,.3], size:[.6,1,1] };
-const P3_COL = ['atmoC','cloudC','ringC','accent'];
+const P3_COL = ['atmoC','cloudC','ringC','accent','cityC'];
 /* The planets that ship with the game, by name. */
 const P3_NAMED = {
   'dirge winds':{kind:'gas', ring:0, warp:.8, seed:41}, 'verdance':{kind:'terran', seed:7},
@@ -5244,6 +5277,7 @@ function p3Default(pl, kind){
   if(k==='molten') m.accent = p3Mix(K.accent, hue, .3);
   m.atmoC = p3Mix(hue, '#ffffff', .25);
   m.cloudC = '#ffffff';
+  m.cityC = '#ffd08a';
   m.ringC = p3Mix(hue, '#fff1d6', .5);
   return m;
 }
@@ -5258,13 +5292,13 @@ function modelOf(pl){
   if(m.kind==='image'){ m.img = pl.art && pl.art.t==='img' ? pl.art.v : ''; if(!m.img) m.kind = 'moon'; }
   return m;
 }
-const p3BakeKey = m => [m.kind,m.seed,m.c,m.accent,m.scale,m.warp,m.level,m.caps, m.img ? m.img.length+hashStr(m.img) : ''].join('|');
+const p3BakeKey = m => [m.kind,m.seed,m.c,m.accent,m.scale,m.warp,m.level,m.caps,m.city, m.img ? m.img.length+hashStr(m.img) : ''].join('|');
 
 const P3_VERT = 'attribute vec2 p;varying vec2 uv;void main(){uv=p*.5+.5;gl_Position=vec4(p,0.,1.);}';
 /* Paints a planet's skin, by direction from its centre, so there are no seams.
    Pass 0: colour + how shiny (water, ice). Pass 1: height, light it gives off, cloud. */
 const P3_BAKE = `precision highp float;varying vec2 uv;
-uniform int uKind,uPass;uniform float uSeed,uScale,uWarp,uLevel,uCaps;uniform vec3 c0,c1,c2;uniform sampler2D uImg;
+uniform int uKind,uPass;uniform float uSeed,uScale,uWarp,uLevel,uCaps,uCity,uFine;uniform vec3 c0,c1,c2;uniform sampler2D uImg;
 vec3 h3(vec3 p){p=fract(p*vec3(.1031,.1030,.0973));p+=dot(p,p.yxz+33.33);return fract((p.xxy+p.yxx)*p.zyx);}
 float h1(vec3 p){p=fract(p*.1031);p+=dot(p,p.zyx+31.32);return fract((p.x+p.y)*p.z);}
 float n3(vec3 x){vec3 i=floor(x),f=fract(x);f=f*f*f*(f*(f*6.-15.)+10.);
@@ -5279,6 +5313,11 @@ vec3 cell(vec3 p){vec3 b=floor(p),f=fract(p);float d1=9.,d2=9.,id=0.;
 vec3 ramp(float t){return t<.5?mix(c0,c1,smoothstep(0.,1.,t*2.)):mix(c1,c2,smoothstep(0.,1.,t*2.-1.));}
 float craters(vec3 q){float h=0.,a=1.,s=2.2;for(int i=0;i<4;i++){vec3 c=cell(q*s+float(i)*13.);float r=.22+.24*c.z;float d=c.x/r;
   h+=a*(smoothstep(1.,.25,d)*-.55+smoothstep(.35,0.,abs(d-1.))*.4);s*=1.95;a*=.55;}return h;}
+/* Rectangular blocks in rows round the globe, n rows pole to pole, a whole number to each row so they meet at the back.
+   xy: how far from the block's nearest street (0 on it); z, w: two random numbers of its own. */
+vec4 blocks(float n){float row=floor(uv.y*n),cr=max(sin((row+.5)/n*3.14159265),.04);float m=max(3.,floor(n*2.*cr*.7));
+ float x=uv.x*m+h1(vec3(row,n,3.)),k=mod(floor(x),m);vec2 f=vec2(fract(x),fract(uv.y*n));vec3 id=vec3(k,row,n);
+ return vec4(min(f.x,1.-f.x),min(f.y,1.-f.y),h1(id+.5),h1(id+31.5));}
 void main(){
  float lo=(uv.x-.5)*6.2831853,la=(uv.y-.5)*3.14159265;
  vec3 d=vec3(cos(la)*sin(lo),sin(la),cos(la)*cos(lo));
@@ -5336,13 +5375,35 @@ void main(){
  }
  float cap=smoothstep(0.,.05,lat-(1.02-uCaps*.62)+(fbm(q*4.)-.5)*.16)*step(.001,uCaps);
  if(uKind!=3){col=mix(col,mix(c2,vec3(.95,.98,1.),.75),cap);h=mix(h,.62+.1*fbm(q*6.),cap);sh=mix(sh,.4,cap);em*=1.-cap;}else col=mix(col,c0,cap*.6);
+ /* Cities. Every place has a pull (want): near a hub, on good ground, low. The slider lowers the bar, so
+    towns appear at the best spots first, spread along the land, join up, and at the top cover seas and ice too. */
+ float lit=0.;
+ if(uCity>0.){
+  float wet=(uKind==0||uKind==1)?sh:0.,bad=max(max(wet,cap),clamp(em*1.2,0.,1.)*(uKind==5?1.:.3));
+  vec3 hb=cell(d*4.6+o),tw=cell(d*13.+o+5.);
+  float want=.40*smoothstep(.62,.05,hb.x)*(.55+.45*hb.z)+.30*smoothstep(.6,.05,tw.x)*(.25+.75*tw.z)+.42*clamp((fbm(d*3.2+o+9.)-.25)*2.,0.,1.);
+  want=clamp(want,0.,1.)*mix(1.,.45,bad);
+  float bar=mix(.69,-.16,pow(uCity,.80));
+  float urb=smoothstep(bar,bar+.13,want),core=smoothstep(bar+.10,bar+.42,want);
+  vec4 b1=cell(d*6.+o+17.).z>.5?blocks(30.):blocks(56.),b2=blocks(uFine>.5?120.:72.);
+  float ave=smoothstep(uFine>.5?.10:.17,.02,min(b1.x,b1.y)),st=smoothstep(.20,.04,min(b2.x,b2.y))*(uFine>.5?1.:.5);
+  float ring=smoothstep(.22,.02,abs(fract(hb.x*9.)-.5))*smoothstep(.5,.3,hb.x)*step(.35,hb.z);
+  float way=smoothstep(.035,.004,hb.y-hb.x)*smoothstep(.12,.4,uCity)*(1.-bad)+smoothstep(.03,.004,tw.y-tw.x)*smoothstep(.35,.65,uCity)*(1.-bad*.8)*.6;
+  float tall=b1.z*.6+b2.z*.4;
+  float zone=.62*hb.z+.38*cell(d*9.+o+2.).z;vec3 steel=mix(vec3(.50,.54,.58),mix(mix(c0,c1,.7),c2,zone),.40)*(.42+.42*zone+.34*tall);
+  steel=mix(steel,steel*.42,max(ave*.6,st*.35));steel=mix(steel,vec3(.80,.84,.86),step(.93,b2.w)*.45+ring*.5);
+  col=mix(col,steel,urb*(.62+.33*core));col=mix(col,vec3(.62,.62,.60),clamp(way,0.,1.)*(1.-urb)*.55);
+  h=mix(h,.52+.10*(tall-.5)*core-.05*ave,urb*.9);sh=mix(sh,.16+.25*step(.8,b2.w),urb);em*=1.-.8*urb;
+  float win=step(mix(.82,.62,core),b2.w)*(.3+.7*b2.z);
+  lit=urb*(.05+.07*core+.50*win+.42*ave*(.35+.65*zone)+.07*st+.60*ring*core+.35*smoothstep(.16,.0,hb.x)*step(.35,hb.z))+way*(1.-urb)*.42;
+ }
  vec3 cq=d*2.1+o+w*1.8;float cl=fbm(vec3(cq.x*1.1,cq.y*2.3,cq.z*1.1)+fbm(cq*1.7)*1.1);
- gl_FragColor=uPass==0?vec4(clamp(col,0.,1.),sh):vec4(clamp(h,0.,1.),clamp(em,0.,1.),cl,1.);
+ gl_FragColor=uPass==0?vec4(clamp(col,0.,1.),sh):vec4(clamp(h,0.,1.),clamp(em,0.,1.),cl,clamp(lit,0.,1.));
 }`;
 /* One frame: ray against sphere, ring plane and moons, lit from the upper left. */
 const P3_FRAG = `precision highp float;varying vec2 uv;
 uniform vec2 uRes,uOff;uniform float uR,uBump,uClouds,uGlow,uAtmo,uRing,uRIn,uRW,uCl,uSeed,uPx;uniform mat3 uRot;
-uniform vec3 uAcc,uAtC,uClC,uRC;uniform vec4 uM[3];uniform sampler2D tA,tB;
+uniform vec3 uAcc,uAtC,uClC,uRC,uCiC;uniform vec4 uM[3];uniform sampler2D tA,tB;
 const vec3 L=vec3(-.52,.50,.69);const float PI=3.14159265;
 vec2 ll(vec3 d){return vec2(atan(d.x,d.z)/(2.*PI)+.5,asin(clamp(d.y,-1.,1.))/PI+.5);}
 float h1(float x){return fract(sin(x*127.1+uSeed)*4375.85);}
@@ -5370,6 +5431,7 @@ void main(){
   vec3 H=normalize(l+vec3(0.,0.,1.));col+=vec3(1.,.96,.9)*A.a*pow(max(dot(Nb,H),0.),46.)*.75*sh*(1.-C);
   float night=smoothstep(.25,-.15,nl);
   col+=uAcc*B.g*uGlow*(.55+1.0*night)*(1.-C*.7)*1.35;
+  float dark=smoothstep(.55,-.10,nl);col+=mix(uCiC,vec3(1.),.45*B.a*B.a)*B.a*(.20+1.32*dark)*(1.-C*.75);
   col=mix(col,uClC*(smoothstep(-.12,.9,nl)*1.12*sh+.06),C*.9);
   float fr=pow(1.-z,2.6);col+=uAtC*fr*uAtmo*(.12+1.05*smoothstep(-.35,.8,nl));
   col*=mix(1.,.80+.20*z,.6);
@@ -5426,9 +5488,11 @@ function p3Setup(){
   gl.disable(gl.BLEND);
   P3.fbo = gl.createFramebuffer();
 }
-/** The two textures of a model's surface, painted once and kept (the last 24). */
-function p3Skin(m){
-  const key = p3BakeKey(m), have = P3.skins.get(key);
+/** The two textures of a model's surface, painted once and kept (the last 24;
+    a fine one counts as four). A planet with cities drawn large gets finer ones, so its streets are sharp. */
+function p3Skin(m, R){
+  const fine = m.city>0 && R>95;
+  const key = p3BakeKey(m) + (fine ? '|fine' : ''), have = P3.skins.get(key);
   if(have){ P3.skins.delete(key); P3.skins.set(key, have); return have; }
   let img = null;
   if(m.kind==='image'){
@@ -5436,7 +5500,7 @@ function p3Skin(m){
     if(!img){ img = new Image(); P3.imgs.set(m.img, img); img.onload = ()=>{ P3.items.forEach(it=>{ it.dirty = true; }); p3Wake(); }; img.src = m.img; }
     if(!img.complete || !img.naturalWidth) return null;
   }
-  const gl = P3.gl, W = 512, H = 256, u = P3.bake.u;
+  const gl = P3.gl, W = fine ? 1024 : 512, H = W/2, u = P3.bake.u;
   const tex = data=>{ const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t);
     if(data){ gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, data); gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false); }
     else gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, W, H, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
@@ -5447,14 +5511,15 @@ function p3Skin(m){
   if(img){
     /* the picture goes on twice, mirrored, so its edges meet at the back */
     const c = document.createElement('canvas'); c.width = W; c.height = H; const x = c.getContext('2d');
-    x.save(); x.translate(256, 0); x.drawImage(img, -128, 0, 256, H); x.scale(-1, 1); x.drawImage(img, -384, 0, 256, H); x.drawImage(img, 128, 0, 256, H); x.restore();
+    x.save(); x.translate(W/2, 0); x.drawImage(img, -W/4, 0, W/2, H); x.scale(-1, 1); x.drawImage(img, -W*3/4, 0, W/2, H); x.drawImage(img, W/4, 0, W/2, H); x.restore();
     try{ src = tex(c); }catch(e){ return null; }                 // a picture this page isn't allowed to read
   }
-  const out = {a:tex(), b:tex()};
+  const out = {a:tex(), b:tex(), w:fine ? 4 : 1};
   gl.disable(gl.SCISSOR_TEST);                       // a frame's clipping must not cut the skin short
   gl.useProgram(P3.bake.p); gl.viewport(0, 0, W, H);
   gl.uniform1i(u.uKind, {terran:0, ocean:1, organic:2, gas:3, desert:4, molten:5, ice:6, moon:7, image:8}[m.kind]);
   gl.uniform1f(u.uSeed, m.seed % 997); gl.uniform1f(u.uScale, m.scale); gl.uniform1f(u.uWarp, m.warp); gl.uniform1f(u.uLevel, m.level); gl.uniform1f(u.uCaps, m.caps);
+  gl.uniform1f(u.uCity, m.city); gl.uniform1f(u.uFine, fine ? 1 : 0);
   ['c0','c1','c2'].forEach((k,i)=>gl.uniform3fv(u[k], p3Rgb(m.c[i])));
   if(u.uImg) gl.uniform1i(u.uImg, 0);
   gl.bindFramebuffer(gl.FRAMEBUFFER, P3.fbo);
@@ -5466,7 +5531,8 @@ function p3Skin(m){
   gl.bindFramebuffer(gl.FRAMEBUFFER, null);
   if(src) gl.deleteTexture(src);
   P3.skins.set(key, out);
-  if(P3.skins.size > 24){ const [k, old] = P3.skins.entries().next().value; gl.deleteTexture(old.a); gl.deleteTexture(old.b); P3.skins.delete(k); }
+  let held = 0; P3.skins.forEach(x=>{ held += x.w; });
+  while(held > 48 || P3.skins.size > 24){ const [k, old] = P3.skins.entries().next().value; gl.deleteTexture(old.a); gl.deleteTexture(old.b); P3.skins.delete(k); held -= old.w; }
   return out;
 }
 
@@ -5480,19 +5546,20 @@ const p3Pose = m => qNorm(qMul(qMul(qAxis(1,0,0,.30), qAxis(0,0,1,-m.tilt*Math.P
 
 /** Draw a model into the shared canvas, w × h pixels. `st`: {q, off:[x,y] px, zoom, t}. */
 function p3Paint(m, w, h, box, st){
-  const gl = P3.gl, skin = p3Skin(m);
-  if(!skin || P3.lost) return 0;
+  const gl = P3.gl;
+  if(P3.lost) return 0;
   if(P3.cv.width < w || P3.cv.height < h){ P3.cv.width = Math.max(P3.cv.width, w); P3.cv.height = Math.max(P3.cv.height, h); }
   const u = P3.draw.u, half = Math.min(w,h)/2;
   const reach = Math.max(1.12, m.ring>0 ? m.ringIn+m.ringW : 0, m.moons ? 1.72+.16*(m.moons-1) : 0);
-  const R = Math.min(box*.47*m.size, half*.95/reach) * st.zoom;
+  const R = Math.min(box*.47*m.size, half*.95/reach) * st.zoom, skin = p3Skin(m, R);
+  if(!skin) return 0;
   gl.useProgram(P3.draw.p); gl.viewport(0, 0, w, h);
   gl.enable(gl.SCISSOR_TEST); gl.scissor(0, 0, w, h); gl.clearColor(0,0,0,0); gl.clear(gl.COLOR_BUFFER_BIT);
   gl.uniform2f(u.uRes, w, h); gl.uniform2f(u.uOff, st.off[0], -st.off[1]); gl.uniform1f(u.uR, R); gl.uniform1f(u.uPx, 1.1/R);
   gl.uniformMatrix3fv(u.uRot, false, qMat(st.q));
   gl.uniform1f(u.uBump, m.bump); gl.uniform1f(u.uClouds, m.clouds); gl.uniform1f(u.uGlow, m.glow); gl.uniform1f(u.uAtmo, m.atmo);
   gl.uniform1f(u.uRing, m.ring); gl.uniform1f(u.uRIn, m.ringIn); gl.uniform1f(u.uRW, m.ringW); gl.uniform1f(u.uSeed, m.seed%97); gl.uniform1f(u.uCl, (st.t*.004)%1);
-  gl.uniform3fv(u.uAcc, p3Rgb(m.accent)); gl.uniform3fv(u.uAtC, p3Rgb(m.atmoC)); gl.uniform3fv(u.uClC, p3Rgb(m.cloudC)); gl.uniform3fv(u.uRC, p3Rgb(m.ringC));
+  gl.uniform3fv(u.uAcc, p3Rgb(m.accent)); gl.uniform3fv(u.uAtC, p3Rgb(m.atmoC)); gl.uniform3fv(u.uClC, p3Rgb(m.cloudC)); gl.uniform3fv(u.uRC, p3Rgb(m.ringC)); gl.uniform3fv(u.uCiC, p3Rgb(m.cityC));
   const M = qMat(st.q), moons = new Float32Array(12);
   for(let i=0;i<m.moons;i++){
     const a = st.t*(.32-.07*i) + i*2.4 + m.seed, d = 1.5+.16*i, x = Math.sin(a)*d, z = Math.cos(a)*d, y = .12*Math.sin(a+i);
@@ -5510,7 +5577,8 @@ function p3Paint(m, w, h, box, st){
 /** Where a live planet goes. Its emoji shows underneath until (or unless) 3D runs. */
 function p3HTML(id, pl, big){
   P3.src = P3.src || {}; P3.src[id] = pl;
-  return `<div class="p3 ${big?'big':''}" data-p3="${esc(id)}"><span class="orb p3-flat" style="--po:${esc(pl.hue||'#4fd6b0')}">${artHTML(pl.art, pl.name)}</span></div>`;
+  const on = id==='studio' || prefOn('p3d');                  // the designer always shows the model: it's what's being designed
+  return `<div class="p3 ${big?'big':''}" ${on?`data-p3="${esc(id)}"`:''}><span class="orb p3-flat" style="--po:${esc(pl.hue||'#4fd6b0')}">${artHTML(pl.art, pl.name)}</span></div>`;
 }
 /** After every redraw the page is new, but the canvases are kept: each goes
     back in its place with its picture still on it, turned as it was. */
@@ -5564,7 +5632,7 @@ function p3Loop(now){
       if(!it.dirty) continue;
       const r = it.el.getBoundingClientRect();
       if(it.drawn && (r.bottom < 0 || r.top > innerHeight || r.right < 0 || r.left > innerWidth)) continue;
-      if(!P3.skins.has(p3BakeKey(it.m)) && bakes++){ it.dirty = true; continue; }     // paint one new surface a frame
+      if(!P3.skins.has(p3BakeKey(it.m)) && !P3.skins.has(p3BakeKey(it.m)+'|fine') && bakes++){ it.dirty = true; continue; }     // paint one new surface a frame
       p3DrawItem(it); P3.busyLast = true;
     }
     if(!covered && !bakes) p3Thumb();
@@ -5591,6 +5659,7 @@ function p3Turn(it, dx, dy){ const a = Math.hypot(dx, dy); if(a) it.q = qNorm(qM
 
 /* Stills, for lists and the rail: drawn when there's a moment, then kept. */
 function p3ThumbHTML(pl){
+  if(!prefOn('p3d')) return artHTML(pl.art, pl.name);
   const m = modelOf(pl), key = JSON.stringify(m), have = P3.thumbs.get(key);
   if(have) return `<img class="p3-still" src="${have}" alt="">`;
   if(P3.tried && !P3.gl) return artHTML(pl.art, pl.name);
@@ -5675,6 +5744,7 @@ document.addEventListener('keydown', e=>{
 const P3_SLIDERS = [
   ['Surface', [['scale','Feature size','Bigger number, finer detail'],['warp','Swirl'],['level','Amount'],['bump','Relief'],['caps','Polar caps']]],
   ['Air & light', [['clouds','Clouds'],['atmo','Atmosphere'],['glow','Night glow']]],
+  ['Cities', [['city','Coverage']]],
   ['Rings & moons', [['ring','Rings'],['ringIn','Ring gap'],['ringW','Ring width'],['moons','Moons']]],
   ['Body', [['size','Size'],['tilt','Tilt'],['spin','Spin']]]
 ];
@@ -5695,7 +5765,7 @@ function planetModelHTML(sel){
     <div class="model-stage">${p3HTML('studio', sel, true)}</div>
     <p class="tiny muted" style="margin:0;text-align:center">Drag to spin, two fingers or Shift-drag to move, double-tap to put it back.</p>
     <div class="row model-kinds" style="gap:6px">${P3_ORDER.filter(k=>k!=='image' || (sel.art && sel.art.t==='img')).map(k=>`<button class="chip ${m.kind===k?'on':''}" aria-pressed="${m.kind===k}" data-act="mkind" data-v="${k}">${P3_KINDS[k].label}</button>`).join('')}</div>
-    <div class="model-cols">${m.kind==='image'?'':m.c.map((v,i)=>col('c'+i, names[i], v)).join('')}${col('accent','Glow light',m.accent)}${col('atmoC','Atmosphere',m.atmoC)}${col('cloudC','Clouds',m.cloudC)}${col('ringC','Rings',m.ringC)}</div>
+    <div class="model-cols">${m.kind==='image'?'':m.c.map((v,i)=>col('c'+i, names[i], v)).join('')}${col('accent','Glow light',m.accent)}${col('cityC','City lights',m.cityC)}${col('atmoC','Atmosphere',m.atmoC)}${col('cloudC','Clouds',m.cloudC)}${col('ringC','Rings',m.ringC)}</div>
     ${P3_SLIDERS.map(([h,list])=>`<div class="model-group"><div class="sb-label">${h}</div><div class="model-nums">${list.map(slider).join('')}</div></div>`).join('')}
     <div class="row"><label class="field" style="width:120px"><span>Pattern number</span><input type="number" min="0" max="9999" data-mbind="seed" value="${m.seed}"></label>
       <p class="tiny muted" style="flex:1;margin:0;align-self:flex-end">The same settings with another number give a different world of the same kind.</p></div>
@@ -5724,15 +5794,15 @@ function modelAct(a, v){
   if(a==='mreset') delete sel.model;
   else if(a==='mkind' && P3_KINDS[v]){
     const old = modelOf(sel), d = modelOf(Object.assign({}, sel, {model:{kind:v}}));
-    /* a new kind brings its own surface; the rings, moons and body you set stay */
-    ['ring','ringIn','ringW','moons','tilt','spin','size','seed','ringC'].forEach(k=>{ d[k] = old[k]; });
+    /* a new kind brings its own surface; the cities, rings, moons and body you set stay */
+    ['ring','ringIn','ringW','moons','tilt','spin','size','seed','ringC','city','cityC'].forEach(k=>{ d[k] = old[k]; });
     sel.model = p3Store(d);
   }else if(a==='mrandom'){
     const kinds = P3_ORDER.filter(k=>k!=='image'), kind = kinds[uiRnd(kinds.length)], r = (lo,hi) => lo + Math.random()*(hi-lo);
     const h = Math.random(), hsl = (hh,s,l) => { const f = n=>{ const k = (n+hh*12)%12; return l - s*Math.min(l,1-l)*Math.max(-1, Math.min(k-3, 9-k, 1)); }; return '#'+[f(0),f(8),f(4)].map(x=>Math.round(x*255).toString(16).padStart(2,'0')).join(''); };
     const h2 = (h + (Math.random()<.5 ? .08 : .38) + Math.random()*.1) % 1;
     const m = modelOf(Object.assign({}, sel, {model:{kind}}));
-    Object.assign(m, {seed:uiRnd(9999), scale:r(.7,1.7), warp:r(.2,.9), level:r(.3,.7), clouds: kind==='moon' ? 0 : r(0,.65), ring: Math.random()<.4 ? r(.4,1) : 0, ringIn:r(1.25,1.5), ringW:r(.2,.65),
+    Object.assign(m, {seed:uiRnd(9999), scale:r(.7,1.7), warp:r(.2,.9), level:r(.3,.7), clouds: kind==='moon' ? 0 : r(0,.65), city: Math.random()<.35 ? r(.15,1) : 0, ring: Math.random()<.4 ? r(.4,1) : 0, ringIn:r(1.25,1.5), ringW:r(.2,.65),
       moons: Math.random()<.45 ? 1+uiRnd(3) : 0, tilt:Math.round(r(-35,35)), spin:r(.15,.5)*(Math.random()<.5?-1:1),
       c: kind==='molten' ? [hsl(h,.25,.08), hsl(h,.3,.18), hsl(h,.45,.32)] : [hsl(h,.55,.2), hsl(h2,.42,.46), hsl(h2,.5,.8)], accent:hsl((h+.5)%1,.95,.62), atmoC:hsl(h2,.7,.72), ringC:hsl(h2,.3,.76)});
     sel.model = p3Store(m);
@@ -6866,6 +6936,7 @@ const PREFS = [
   ['anim',     'Ability animations', 'Beams, crumbling cards, Energy flying in.'],
   ['follow',   'Follow other players\u2019 reveals', 'Zoom in on each card as it\u2019s turned over, and on what it affects.'],
   ['yourturn', '\u201CYour Turn\u201D banner', 'A large banner when it\u2019s your turn to reveal.'],
+  ['p3d',      '3D planets', 'Real models you can spin. Off: each planet shows its emoji or picture, which is easier on an older phone.'],
   ['spin',     'Planets turn by themselves', 'You can always spin them by hand.']
 ];
 const prefOn = k => !(LIB && LIB.settings && LIB.settings[k]===false);
@@ -6881,9 +6952,9 @@ function settingsBodyHTML(){
     <div class="set-row"><span class="set-txt"><b>Appearance</b><span>Menus and sheets; the board is always dark.</span></span>
       <span class="set-seg" role="group" aria-label="Appearance">${[['','Auto'],['light','Light'],['dark','Dark']].map(([v,l])=>`<button class="chip ${theme===v?'on':''}" aria-pressed="${theme===v}" data-act="settheme" data-v="${v}">${l}</button>`).join('')}</span></div>
     ${PREFS.map(([k,l,d])=>{
-      const needs = k==='follow' && !prefOn('anim');
+      const needs = k==='follow' && !prefOn('anim') ? 'Needs ability animations switched on.' : k==='spin' && !prefOn('p3d') ? 'Needs 3D planets switched on.' : '';
       return `<button class="set-row" role="switch" aria-checked="${prefOn(k)}" data-act="pref" data-v="${k}" ${needs?'disabled':''}>
-        <span class="set-txt"><b>${l}</b><span>${needs?'Needs ability animations switched on.':d}</span></span><span class="set-sw" aria-hidden="true"></span></button>`; }).join('')}
+        <span class="set-txt"><b>${l}</b><span>${needs || d}</span></span><span class="set-sw" aria-hidden="true"></span></button>`; }).join('')}
     ${calm?'<p class="tiny muted" style="margin:0">This device asks for reduced motion, so animations stay off whatever is set here.</p>':''}
   </div>`;
 }
@@ -6960,7 +7031,9 @@ function glossaryFor(fx){
   if((fx||[]).some(f=>{ const w = whenOf(f); return w!=='reveal' && w!=='activate'; })) add('passiveMark');
   /* passive and timed triggers explain themselves by their own words */
   const whens = [...new Set((fx||[]).map(whenOf).filter(w=>w!=='reveal' && w!=='activate'))];
-  return keys.map(k=>GLOSSARY[k]).concat(whens.map(w=>[WHEN[w].label, w==='roundStart'||w==='roundEnd'||w==='nextRound'||w==='gameEnd'
+  return keys.map(k=>GLOSSARY[k]).concat(whens.map(w=>[WHEN[w].label, w==='inHand'
+    ? 'Fires every round for as long as you hold this card, after the last reveal and after the cards on planets. Once it\u2019s played it stops. Bonus Power it gains stays on it when you play it.'
+    : w==='roundStart'||w==='roundEnd'||w==='nextRound'||w==='gameEnd'
     ? 'Fires for this card while it\u2019s face up on a planet. Cards fire in the order they were played.'
     : 'A passive ability: it waits on the card and fires right after whatever set it off.']));
 }
@@ -7176,6 +7249,7 @@ function rulesBodyHTML(){
     <div class="stack tiny">
       <div><b>On reveal</b> is the default. <b>Passive</b> abilities wait on the card instead: <i>when this card is drawn</i>, <i>discarded</i> or <i>destroyed</i>, or <i>whenever a card goes to / leaves the graveyard</i>. They resolve right after whatever set them off.</div>
       <div><b>Timed</b> abilities belong to face-up cards on planets: <i>at the start of each round</i> (after income and harvest), <i>at the end of each round</i> (after the last reveal), <i>at the start of the next round</i> (once, the round after the card was played) and <i>at the end of the game</i> (before the final tally). They go off in the order the cards were played — the log lists them.</div>
+      <div><b>In hand:</b> <i>at the end of each round, if this card is in your hand</i> — fires every round you hold on to it, after the cards on planets, in turn order and left to right. It has no “here”, and the log names the card, so the others learn you’re holding it. Bonus Power it gives itself stays on it when it’s played.</div>
       <div><b>Activate (2 Energy, twice): …</b> — tap the card during your own reveal turn to use it, from the round after it was played, once per round. It costs that much Energy (no Energy, no ability) and has that many uses in all, or unlimited. Cards with one show ⚙; once every card is face up your turn waits for <b>End turn</b>, so there's always a moment to use them.</div>
       <div><b>… if X is at least N</b> — a condition, checked as the effect comes up: the round number, your Energy, your hand, the planets you're winning… If it isn't true, that effect (and anything chained to it) is skipped. A range works too: <i>if the round number is between 3 and 4</i> (both ends count).</div>
       <div>A condition or filter that reads an enemy card here (its strongest or weakest Power, highest or lowest cost) fails when there's no enemy card here at all.</div>
@@ -7763,6 +7837,9 @@ function gateFields(f, i){
 function effectRowHTML(f, i, count, nested){
   const needs = needsOf(f);
   let html = '';
+  /* effects that would quietly do nothing from a hand say so */
+  const lost = whenOf(f)==='inHand' && !nested && ((f.t && (/Here$/.test(f.t) || (f.t==='self' && ['destroy','recall','move'].includes(f.v)))) || (f.target && f.target.here)
+    || (f.v==='move' && f.dest==='here') || (f.v==='summon' && (f.at||'here')==='here'));
   if(!nested) html += fxSelect(i, 'when', 'Trigger', Object.entries(WHEN).map(([k,w])=>[k, w.label]), whenOf(f));
   html += fxSelect(i, 'v', 'Verb', Object.entries(VERBS).filter(([k])=>!(nested && k==='choose')).map(([k,v])=>[k, v.label]), f.v);
 
@@ -7838,6 +7915,7 @@ function effectRowHTML(f, i, count, nested){
     <div class="fx-row-fields">${html}
       <button class="btn sm ghost danger" data-act="delfx" data-i="${i}" aria-label="Remove this ${nested?'option':'effect'}">✕</button>
       ${needs.includes('amount') && helpOf(f.nFrom) ? `<p class="fx-help">${esc(helpOf(f.nFrom))}</p>` : ''}
+      ${lost ? '<p class="fx-help">In a hand there is no \u201chere\u201d, and this card can\u2019t be moved, destroyed or recalled from there \u2014 so this effect would do nothing. Pick a planet, one card, or all of your cards instead.</p>' : ''}
     </div>
     ${actBlockHTML}
     ${gateFields(f, i)}
@@ -10066,7 +10144,7 @@ function recordGame(){
    go straight away (offline, or a server without the log yet) waits in this
    browser (MATCHQ_KEY) and goes the next time the page is open and online. */
 const MATCHQ_KEY = KEY + '.matchq', MATCHQ_MAX = 12;
-const GAME_VERSION = '0.9.9';
+const GAME_VERSION = '0.9.10';
 /** A game with a bot in a seat. Those stay in the history but not in the record or the stats. */
 function isVsBots(g){ return !!(g && (g.players||[]).some(p=>p && p.bot)); }
 function matchEntry(){
